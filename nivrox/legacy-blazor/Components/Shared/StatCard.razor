@@ -1,0 +1,28 @@
+<MudPaper Class="pa-4" Elevation="0" Outlined="true" Style="height:100%">
+    <div class="d-flex align-center gap-2 mb-1">
+        @if (Logo is not null)
+        {
+            <ProductIcon Slug="@Logo" Fallback="@Icon" Size="18" Alt="" />
+        }
+        else
+        {
+            <MudIcon Icon="@Icon" Size="Size.Small" Color="@IconColor" />
+        }
+        <MudText Typo="Typo.body2" Class="mud-text-secondary">@Title</MudText>
+    </div>
+    <MudText Typo="Typo.h4">@Value</MudText>
+    @if (!string.IsNullOrEmpty(Hint))
+    {
+        <MudText Typo="Typo.caption" Class="mud-text-secondary">@Hint</MudText>
+    }
+</MudPaper>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    [Parameter] public string Value { get; set; } = "–";
+    [Parameter] public string? Hint { get; set; }
+    [Parameter] public string Icon { get; set; } = Icons.Material.Filled.Info;
+    [Parameter] public Color IconColor { get; set; } = Color.Default;
+    /// <summary>Product logo slug (Dashboard Icons); shown instead of Icon when it loads.</summary>
+    [Parameter] public string? Logo { get; set; }
+}

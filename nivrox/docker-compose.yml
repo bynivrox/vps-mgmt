@@ -1,0 +1,31 @@
+# Nivrox — published only through Pangolin (resource → http://nivrox:8080, auth ON).
+name: nivrox
+services:
+  nivrox:
+    build: .
+    image: nivrox:local
+    container_name: nivrox
+    restart: unless-stopped
+    env_file: .env
+    group_add: ["${AGENT_GID:-2470}"]   # may open the host agent's socket
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    volumes:
+      - nivrox-data:/data
+      - /var/lib/nivrox/sock:/var/lib/nivrox/sock
+    networks: [pangolin, observability, dokploy]
+
+networks:
+  pangolin:
+    external: true
+  observability:
+    external: true
+    name: observability_obs
+  dokploy:
+    external: true
+    name: dokploy-network
+
+volumes:
+  nivrox-data:

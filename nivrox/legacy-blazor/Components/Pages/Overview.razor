@@ -1,0 +1,117 @@
+@page "/"
+@inherits ConsolePage
+@inject AgentClient Agent
+
+<PageTitle>Overview · NCC</PageTitle>
+
+<div class="d-flex align-center mb-4">
+    <MudText Typo="Typo.h4" Class="flex-grow-1">Overview</MudText>
+    <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="LoadAsync" Disabled="_loading">Refresh</MudButton>
+</div>
+@if (_loading) { <MudProgressLinear Indeterminate="true" Class="mb-4" /> }
+
+<MudGrid Spacing="3" Class="mb-4">
+    <MudItem xs="12" sm="6" md="3">
+        <StatCard Title="Servers online" Icon="@Icons.Material.Filled.Dns" IconColor="Color.Primary" Logo="prometheus"
+                  Value="@(_nodes is null ? "–" : $"{_online}/{_nodes.Count}")" Hint="reporting metrics in the last 5 min" />
+    </MudItem>
+    <MudItem xs="12" sm="6" md="3">
+        <StatCard Title="Firing alerts" Logo="grafana" Icon="@Icons.Material.Filled.NotificationsActive" IconColor="@(_alerts?.Count > 0 ? Color.Error : Color.Success)"
+                  Value="@(_alerts?.Count.ToString() ?? "–")" Hint="from Grafana alert rules" />
+    </MudItem>
+    <MudItem xs="12" sm="6" md="3">
+        <StatCard Title="IPs banned" Icon="@Icons.Material.Filled.Block" IconColor="Color.Warning" Logo="crowdsec"
+                  Value="@(_bans?.Count.ToString() ?? "–")" Hint="CrowdSec, management VPS" />
+    </MudItem>
+    <MudItem xs="12" sm="6" md="3">
+        <StatCard Title="SIEM agents active" Icon="@Icons.Material.Filled.Security" IconColor="Color.Info" Logo="wazuh"
+                  Value="@(_agents is null ? "–" : $"{_agents.Count(a => a.Status == "active")}/{_agents.Count}")" Hint="Wazuh" />
+    </MudItem>
+</MudGrid>
+
+<MudGrid Spacing="3">
+    <MudItem xs="12" md="7">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <div class="d-flex align-center gap-2 mb-2"><ProductIcon Slug="grafana" Fallback="@Icons.Material.Filled.NotificationsActive" /><MudText Typo="Typo.h6">Firing alerts</MudText></div>
+            @if (Hub.Get<IAlertSource>() is null)
+            {
+                <NotConnected What="Grafana alerts" Hint="Set GRAFANA_TOKEN (a Grafana service-account token with the Viewer role) in /opt/nivrox/.env." />
+            }
+            <LoadError Source="Grafana" Error="@_alertsError" />
+            @if (_alerts is { Count: 0 })
+            {
+                <MudText Typo="Typo.body2" Class="mud-text-secondary">Nothing is firing.</MudText>
+            }
+            else if (_alerts is not null)
+            {
+                <MudTable Items="_alerts" Dense="true" Hover="true" Elevation="0">
+                    <HeaderContent><MudTh>Alert</MudTh><MudTh>Server</MudTh><MudTh>Since</MudTh></HeaderContent>
+                    <RowTemplate>
+                        <MudTd DataLabel="Alert">
+                            <MudChip T="string" Size="Size.Small" Color="@(context.Severity == "critical" ? Color.Error : Color.Warning)">@context.Severity</MudChip>
+                            <b>@context.Name</b>
+                            <MudText Typo="Typo.caption" Class="d-block mud-text-secondary">@context.Summary</MudText>
+                        </MudTd>
+                        <MudTd DataLabel="Server">@context.Server</MudTd>
+                        <MudTd DataLabel="Since">@Ago(context.Since)</MudTd>
+                    </RowTemplate>
+                </MudTable>
+            }
+        </MudPaper>
+    </MudItem>
+    <MudItem xs="12" md="5">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <div class="d-flex align-center gap-2 mb-2"><ProductIcon Slug="loki" Fallback="@Icons.Material.Filled.Key" /><MudText Typo="Typo.h6">SSH logins, last 24 h</MudText></div>
+            <LoadError Source="Loki" Error="@_loginsError" />
+            @if (_logins is { Count: 0 })
+            {
+                <MudText Typo="Typo.body2" Class="mud-text-secondary">No logins.</MudText>
+            }
+            @foreach (var l in _logins ?? Array.Empty<LogEntry>())
+            {
+                <div class="log-line"><span class="mud-text-secondary">@l.Time.ToLocalTime().ToString("dd MMM HH:mm")</span> <b>@l.Server</b> @l.Message</div>
+            }
+        </MudPaper>
+    </MudItem>
+</MudGrid>
+
+@code {
+    private bool _loading;
+    private IReadOnlyList<NodeInfo>? _nodes;
+    private int _online;
+    private IReadOnlyList<ActiveAlert>? _alerts;
+    private IReadOnlyList<BanDecision>? _bans;
+    private IReadOnlyList<SecurityAgent>? _agents;
+    private IReadOnlyList<LogEntry>? _logins;
+    private string? _alertsError, _loginsError;
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        var nodes = TryLoad(() => Agent.GetNodesAsync());
+        var metrics = LoadFrom<IMetricsSource, IReadOnlyDictionary<string, ServerMetrics>>(m => m.GetCurrentAsync());
+        var alerts = LoadFrom<IAlertSource, IReadOnlyList<ActiveAlert>>(a => a.GetFiringAsync());
+        var bans = LoadFrom<IBanManager, IReadOnlyList<BanDecision>>(b => b.GetBansAsync());
+        var agents = LoadFrom<ISecurityPlatform, IReadOnlyList<SecurityAgent>>(s => s.GetAgentsAsync());
+        var logins = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.SshLogins, TimeSpan.FromHours(24), limit: 15));
+        await Task.WhenAll(nodes, metrics, alerts, bans, agents, logins);
+
+        _nodes = nodes.Result.Value;
+        _online = _nodes?.Count(n => metrics.Result.Value?.ContainsKey(n.Name) == true) ?? 0;
+        (_alerts, _alertsError) = alerts.Result;
+        _bans = bans.Result.Value;
+        _agents = agents.Result.Value;
+        (_logins, _loginsError) = logins.Result;
+        if (nodes.Result.Error is { } e) Snackbar.Add($"Host agent: {e}", Severity.Warning);
+        _loading = false;
+    }
+
+    private static string Ago(DateTimeOffset? t)
+    {
+        if (t is null) return "";
+        var d = DateTimeOffset.UtcNow - t.Value;
+        return d.TotalMinutes < 60 ? $"{(int)d.TotalMinutes} min" : d.TotalHours < 48 ? $"{(int)d.TotalHours} h" : $"{(int)d.TotalDays} d";
+    }
+}

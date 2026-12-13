@@ -1,0 +1,140 @@
+@page "/apps"
+@inherits ConsolePage
+@inject IConfiguration Config
+
+<PageTitle>Apps &amp; access · NCC</PageTitle>
+
+<div class="d-flex align-center mb-4 gap-2">
+    <MudText Typo="Typo.h4" Class="flex-grow-1">Apps &amp; access</MudText>
+    <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="LoadAsync" Disabled="_loading">Refresh</MudButton>
+</div>
+@if (_loading) { <MudProgressLinear Indeterminate="true" Class="mb-2" /> }
+
+<MudGrid Spacing="3">
+    <MudItem xs="12" lg="7">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <div class="d-flex align-center mb-2">
+                <ProductIcon Slug="@(_platform?.IconSlug)" Fallback="@Icons.Material.Filled.Apps" Size="24" />
+                <MudText Typo="Typo.h6" Class="flex-grow-1 ml-2">Apps <span class="mud-text-secondary">· @(_platform?.Name ?? "no platform")</span></MudText>
+                @if (Link("DOKPLOY_HOST") is { } dokploy)
+                {
+                    <MudButton Size="Size.Small" Href="@dokploy" Target="_blank" EndIcon="@Icons.Material.Filled.OpenInNew">Open Dokploy</MudButton>
+                }
+            </div>
+            @if (_platform is null)
+            {
+                <NotConnected What="Dokploy" Hint="Create an API key in Dokploy (Settings → Profile → API/CLI Keys) and set DOKPLOY_API_KEY in /opt/nivrox/.env." />
+            }
+            <LoadError Source="Apps" Error="@_appsError" />
+            <MudTable Items="_apps" Dense="true" Hover="true" Elevation="0" GroupBy="_byProject" GroupHeaderStyle="font-weight:500">
+                <HeaderContent><MudTh>Name</MudTh><MudTh>Type</MudTh><MudTh>Status</MudTh><MudTh></MudTh></HeaderContent>
+                <GroupHeaderTemplate><MudTh colspan="4">@($"{context.Key}")</MudTh></GroupHeaderTemplate>
+                <RowTemplate>
+                    <MudTd DataLabel="Name">@context.Name</MudTd>
+                    <MudTd DataLabel="Type">@context.Kind</MudTd>
+                    <MudTd DataLabel="Status">
+                        <MudChip T="string" Size="Size.Small" Color="@StatusColor(context.Status)">@context.Status</MudChip>
+                    </MudTd>
+                    <MudTd Style="text-align:right">
+                        <MudButton Size="Size.Small" StartIcon="@Icons.Material.Filled.RocketLaunch" OnClick="@(() => DeployAsync(context))" Disabled="@(_deploying == context.Id)">Deploy</MudButton>
+                    </MudTd>
+                </RowTemplate>
+                <NoRecordsContent><MudText Class="pa-2">No apps found.</MudText></NoRecordsContent>
+            </MudTable>
+        </MudPaper>
+    </MudItem>
+
+    <MudItem xs="12" lg="5">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <div class="d-flex align-center mb-2">
+                <ProductIcon Slug="@(_gateway?.IconSlug)" Fallback="@Icons.Material.Filled.VpnLock" Size="24" />
+                <MudText Typo="Typo.h6" Class="flex-grow-1 ml-2">Access <span class="mud-text-secondary">· @(_gateway?.Name ?? "no gateway")</span></MudText>
+                @if (Link("PANGOLIN_HOST") is { } pangolin)
+                {
+                    <MudButton Size="Size.Small" Href="@pangolin" Target="_blank" EndIcon="@Icons.Material.Filled.OpenInNew">Open Pangolin</MudButton>
+                }
+            </div>
+            @if (_gateway is null)
+            {
+                <NotConnected What="Pangolin" Hint="Create a root API key in Pangolin and set PANGOLIN_API_KEY in /opt/nivrox/.env (the installer already enabled the Integration API)." />
+            }
+            <LoadError Source="Access" Error="@_accessError" />
+            <MudText Typo="Typo.subtitle2" Class="mt-2">Sites</MudText>
+            @foreach (var s in _sites)
+            {
+                <div class="d-flex align-center gap-2 py-1">
+                    <MudIcon Icon="@Icons.Material.Filled.Circle" Style="font-size:.7rem" Color="@(s.Online ? Color.Success : Color.Error)" />
+                    <span>@s.Name</span>
+                    <MudText Typo="Typo.caption" Class="mud-text-secondary">@s.Type</MudText>
+                </div>
+            }
+            <MudText Typo="Typo.subtitle2" Class="mt-4">Resources</MudText>
+            @foreach (var r in _resources)
+            {
+                <div class="d-flex align-center gap-2 py-1">
+                    @if (r.AuthRequired == false)
+                    {
+                        <MudTooltip Text="Public without sign-in"><MudIcon Icon="@Icons.Material.Filled.LockOpen" Size="Size.Small" Color="Color.Warning" /></MudTooltip>
+                    }
+                    else
+                    {
+                        <MudIcon Icon="@Icons.Material.Filled.Lock" Size="Size.Small" Color="Color.Success" />
+                    }
+                    <span>@r.Name</span>
+                    @if (r.Domain is not null)
+                    {
+                        <MudLink Href="@($"https://{r.Domain}")" Target="_blank" Typo="Typo.caption">@r.Domain</MudLink>
+                    }
+                </div>
+            }
+        </MudPaper>
+    </MudItem>
+</MudGrid>
+
+@code {
+    private bool _loading;
+    private string? _deploying, _appsError, _accessError;
+    private IAppPlatform? _platform;
+    private IAccessGateway? _gateway;
+    private IReadOnlyList<AppInfo> _apps = [];
+    private IReadOnlyList<GatewaySite> _sites = [];
+    private IReadOnlyList<GatewayResource> _resources = [];
+    private readonly TableGroupDefinition<AppInfo> _byProject = new() { GroupName = "Project", Indentation = false, Expandable = false, Selector = a => a.Project ?? "–" };
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        _platform = Hub.Get<IAppPlatform>();
+        _gateway = Hub.Get<IAccessGateway>();
+        var apps = LoadFrom<IAppPlatform, IReadOnlyList<AppInfo>>(p => p.GetAppsAsync());
+        var sites = LoadFrom<IAccessGateway, IReadOnlyList<GatewaySite>>(g => g.GetSitesAsync());
+        var resources = LoadFrom<IAccessGateway, IReadOnlyList<GatewayResource>>(g => g.GetResourcesAsync());
+        await Task.WhenAll(apps, sites, resources);
+        (var a, _appsError) = apps.Result;
+        _apps = a ?? Array.Empty<AppInfo>();
+        _sites = sites.Result.Value ?? Array.Empty<GatewaySite>();
+        _resources = resources.Result.Value ?? Array.Empty<GatewayResource>();
+        _accessError = sites.Result.Error ?? resources.Result.Error;
+        _loading = false;
+    }
+
+    private async Task DeployAsync(AppInfo app)
+    {
+        if (_platform is null) return;
+        _deploying = app.Id;
+        await ChangeAsync("deploy", $"{app.Project}/{app.Name}", () => _platform.DeployAsync(app), $"Deploy of {app.Name} started");
+        _deploying = null;
+    }
+
+    private string? Link(string key) => string.IsNullOrWhiteSpace(Config[key]) ? null : $"https://{Config[key]}";
+
+    private static Color StatusColor(string s) => s switch
+    {
+        "done" or "running" => Color.Success,
+        "error" => Color.Error,
+        "idle" => Color.Default,
+        _ => Color.Info,
+    };
+}

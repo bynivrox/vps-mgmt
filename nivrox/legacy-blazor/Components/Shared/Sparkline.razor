@@ -1,0 +1,28 @@
+@* Minimal SVG line chart (0-100 scale) — no chart library needed. *@
+<svg viewBox="0 0 @W @H" width="100%" height="@H" preserveAspectRatio="none" role="img" aria-label="@Label">
+    <line x1="0" y1="@Y(75)" x2="@W" y2="@Y(75)" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="4 4" />
+    @if (Points.Count > 1)
+    {
+        <polyline fill="none" stroke="var(--mud-palette-primary)" stroke-width="2" vector-effect="non-scaling-stroke" points="@Path" />
+    }
+</svg>
+
+@code {
+    [Parameter] public IReadOnlyList<MetricPoint> Points { get; set; } = [];
+    [Parameter] public string Label { get; set; } = "";
+    private const int W = 600;
+    private const int H = 80;
+    private static string Y(double v) => (H - Math.Clamp(v, 0, 100) / 100.0 * (H - 4) - 2).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+
+    private string Path
+    {
+        get
+        {
+            if (Points.Count < 2) return "";
+            var t0 = Points[0].Time.ToUnixTimeSeconds();
+            var span = Math.Max(1, Points[^1].Time.ToUnixTimeSeconds() - t0);
+            return string.Join(' ', Points.Select(p =>
+                ((p.Time.ToUnixTimeSeconds() - t0) * (double)W / span).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "," + Y(p.Value)));
+        }
+    }
+}

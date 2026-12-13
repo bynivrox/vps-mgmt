@@ -1,0 +1,47 @@
+@inherits LayoutComponentBase
+@inject NavigationManager Nav
+
+<MudThemeProvider Theme="_theme" IsDarkMode="_dark" />
+<MudPopoverProvider />
+<MudDialogProvider />
+<MudSnackbarProvider />
+
+<MudLayout>
+    <MudAppBar Elevation="0" Dense="true">
+        <MudIconButton Icon="@Icons.Material.Filled.Menu" Color="Color.Inherit" Edge="Edge.Start" OnClick="@(() => _drawer = !_drawer)" aria-label="Toggle menu" />
+        <MudIcon Icon="@Icons.Material.Filled.Cloud" Class="ml-2 mr-2" />
+        <MudText Typo="Typo.h6" Class="d-none d-sm-flex">Nivrox Cloud Console</MudText>
+        <MudText Typo="Typo.h6" Class="d-flex d-sm-none">NCC</MudText>
+        <MudSpacer />
+        <AuthorizeView>
+            <MudText Typo="Typo.body2" Class="mr-2 d-none d-sm-flex">@context.User.Identity?.Name</MudText>
+        </AuthorizeView>
+        <MudTooltip Text="@(_dark ? "Light mode" : "Dark mode")">
+            <MudIconButton Icon="@(_dark ? Icons.Material.Filled.LightMode : Icons.Material.Filled.DarkMode)" Color="Color.Inherit" OnClick="@(() => _dark = !_dark)" aria-label="Toggle dark mode" />
+        </MudTooltip>
+        <MudTooltip Text="Sign out">
+            <MudIconButton Icon="@Icons.Material.Filled.Logout" Color="Color.Inherit" OnClick="SignOut" aria-label="Sign out" />
+        </MudTooltip>
+    </MudAppBar>
+    <MudDrawer @bind-Open="_drawer" ClipMode="DrawerClipMode.Always" Elevation="0" Variant="DrawerVariant.Responsive">
+        <NavMenu />
+    </MudDrawer>
+    <MudMainContent>
+        <MudContainer MaxWidth="MaxWidth.ExtraLarge" Class="py-6">
+            @Body
+        </MudContainer>
+    </MudMainContent>
+</MudLayout>
+
+@code {
+    private bool _drawer = true;
+    private bool _dark = true;
+
+    private readonly MudTheme _theme = new()
+    {
+        PaletteLight = new PaletteLight { Primary = "#594ae2", AppbarBackground = "#ffffff", AppbarText = "#27272a" },
+        PaletteDark = new PaletteDark { Primary = "#8b7ff0", AppbarBackground = "#1c1c20", Background = "#141417", Surface = "#1c1c20", DrawerBackground = "#1c1c20" }
+    };
+
+    private void SignOut() => Nav.NavigateTo("/auth/logout", forceLoad: true);
+}

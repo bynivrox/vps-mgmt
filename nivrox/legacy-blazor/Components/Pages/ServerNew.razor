@@ -1,0 +1,242 @@
+@page "/servers/new"
+@inherits ConsolePage
+@implements IDisposable
+@inject AgentClient Agent
+@inject IEnumerable<IServerProvider> Providers
+@inject IJSRuntime JS
+
+<PageTitle>Add server · NCC</PageTitle>
+
+<MudBreadcrumbs Items="_crumbs" Class="px-0 pt-0" />
+<MudText Typo="Typo.h4" Class="mb-4">Add server</MudText>
+
+@if (_job is null)
+{
+    <MudGrid Spacing="3">
+        <MudItem xs="12" md="7">
+            <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+                <MudStack Spacing="3">
+                    <MudSelect T="string" @bind-Value="_providerId" Label="Provider" Variant="Variant.Outlined">
+                        @foreach (var p in Providers)
+                        {
+                            <MudSelectItem T="string" Value="@p.Id" Disabled="@(!p.IsConfigured)">@p.DisplayName@(p.IsConfigured ? "" : " (not configured)")</MudSelectItem>
+                        }
+                    </MudSelect>
+                    <div class="d-flex align-center gap-2">
+                        <ProductIcon Slug="@(Provider?.IconSlug)" Fallback="@Icons.Material.Filled.Dns" Size="22" />
+                        <MudText Typo="Typo.body2" Class="mud-text-secondary">@Provider?.Description</MudText>
+                    </div>
+
+                    <MudTextField T="string" @bind-Value="_name" Label="Server name" Variant="Variant.Outlined"
+                                  HelperText="Lowercase letters, digits and dashes, e.g. web-1. Used in Grafana, Wazuh and Pangolin." />
+
+                    @if (Provider is { CanCreateServers: true })
+                    {
+                        <MudSelect T="string" @bind-Value="_location" Label="Location" Variant="Variant.Outlined">
+                            @foreach (var o in _options.Locations) { <MudSelectItem T="string" Value="@o.Id">@o.Label</MudSelectItem> }
+                        </MudSelect>
+                        <MudSelect T="string" @bind-Value="_size" Label="Size" Variant="Variant.Outlined">
+                            @foreach (var o in _options.Sizes) { <MudSelectItem T="string" Value="@o.Id">@o.Label</MudSelectItem> }
+                        </MudSelect>
+                        <MudSelect T="string" @bind-Value="_image" Label="Image" Variant="Variant.Outlined">
+                            @foreach (var o in _options.Images) { <MudSelectItem T="string" Value="@o.Id">@o.Label</MudSelectItem> }
+                        </MudSelect>
+                    }
+                    else
+                    {
+                        <div class="d-flex gap-3">
+                            <MudTextField T="string" @bind-Value="_host" Label="Public IP or hostname" Variant="Variant.Outlined" Class="flex-grow-1" />
+                            <MudNumericField T="int" @bind-Value="_port" Label="SSH port" Variant="Variant.Outlined" Min="1" Max="65535" Style="max-width:130px" />
+                        </div>
+                        <MudRadioGroup T="string" @bind-Value="_auth">
+                            <MudRadio T="string" Value="@("key")" Color="Color.Primary">The provisioning key is installed</MudRadio>
+                            <MudRadio T="string" Value="@("password")" Color="Color.Primary">Use the root password once</MudRadio>
+                        </MudRadioGroup>
+                        @if (_auth == "password")
+                        {
+                            <MudTextField T="string" @bind-Value="_password" Label="Root password" Variant="Variant.Outlined" InputType="InputType.Password"
+                                          HelperText="Used once to install the provisioning key, never stored. Password login is switched off afterwards." />
+                        }
+                    }
+                </MudStack>
+            </MudPaper>
+
+            <MudPaper Class="pa-4 mt-3" Outlined="true" Elevation="0">
+                <MudText Typo="Typo.h6" Class="mb-2">Options</MudText>
+                <MudStack Spacing="1">
+                    <MudSwitch T="bool" @bind-Value="_publicWeb" Color="Color.Primary" Label="Public web (80/443) — off if apps are only reached through Pangolin" />
+                    <MudSwitch T="bool" @bind-Value="_publicSsh" Color="Color.Primary" Label="Public SSH — off means SSH only over WireGuard" />
+                    <MudSwitch T="bool" @bind-Value="_crowdsec" Color="Color.Primary" Label="CrowdSec (auto-bans + community blocklist)" />
+                    <MudSwitch T="bool" @bind-Value="_copyKeys" Color="Color.Primary" Label="Copy my SSH keys from the management VPS" />
+                    <MudTextField T="string" @bind-Value="_openPorts" Label="Extra public ports" Placeholder="8080 51820/udp" Variant="Variant.Outlined" Class="mt-2"
+                                  HelperText="Space separated. You can change these later on the Firewall page." />
+                </MudStack>
+                <MudExpansionPanels Elevation="0" Class="mt-3">
+                    <MudExpansionPanel Text="Pangolin connector (Newt)">
+                        <MudText Typo="Typo.body2" Class="mb-2">In Pangolin: Sites → Add site → Newt, then paste the ID and secret here.</MudText>
+                        <MudTextField T="string" @bind-Value="_newtId" Label="Newt ID" Variant="Variant.Outlined" Class="mb-2" />
+                        <MudTextField T="string" @bind-Value="_newtSecret" Label="Newt secret" Variant="Variant.Outlined" InputType="InputType.Password" />
+                    </MudExpansionPanel>
+                </MudExpansionPanels>
+            </MudPaper>
+
+            <div class="d-flex justify-end mt-3">
+                <MudButton Variant="Variant.Filled" Color="Color.Primary" Size="Size.Large" StartIcon="@Icons.Material.Filled.RocketLaunch"
+                           OnClick="StartAsync" Disabled="_starting">Set up server</MudButton>
+            </div>
+        </MudItem>
+
+        <MudItem xs="12" md="5">
+            <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+                <MudText Typo="Typo.h6">Provisioning key</MudText>
+                <MudText Typo="Typo.body2" Class="mb-3 mud-text-secondary">
+                    Add this public key as an SSH key at your VPS provider (or to the server's
+                    <code>/root/.ssh/authorized_keys</code>). After setup it only works from the management VPS over WireGuard.
+                </MudText>
+                <pre class="key-box">@(_key ?? "loading…")</pre>
+                <MudButton Variant="Variant.Text" StartIcon="@Icons.Material.Filled.ContentCopy" OnClick="CopyKey" Disabled="_key is null">Copy</MudButton>
+            </MudPaper>
+            <MudPaper Class="pa-4 mt-3" Outlined="true" Elevation="0">
+                <MudText Typo="Typo.h6" Class="mb-2">What happens</MudText>
+                <ol class="steps">
+                    <li>The server joins the private WireGuard network.</li>
+                    <li>SSH is hardened (keys only), UFW + Docker firewall guard, fail2ban, automatic security updates.</li>
+                    <li>Docker, metrics and log shipping (Alloy), CrowdSec and the Wazuh agent are installed.</li>
+                    <li>The provisioning key is locked to the WireGuard network.</li>
+                </ol>
+            </MudPaper>
+        </MudItem>
+    </MudGrid>
+}
+else
+{
+    <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+        <div class="d-flex align-center gap-3 mb-3">
+            @if (_job.Status == "running")
+            {
+                <MudProgressCircular Indeterminate="true" Size="Size.Small" Color="Color.Primary" />
+                <MudText Typo="Typo.h6">Setting up @_job.Target…</MudText>
+            }
+            else if (_job.Status == "succeeded")
+            {
+                <MudIcon Icon="@Icons.Material.Filled.CheckCircle" Color="Color.Success" />
+                <MudText Typo="Typo.h6">@_job.Target is ready</MudText>
+            }
+            else
+            {
+                <MudIcon Icon="@Icons.Material.Filled.Error" Color="Color.Error" />
+                <MudText Typo="Typo.h6">Setup of @_job.Target failed</MudText>
+            }
+            <MudSpacer />
+            @if (_job.Status != "running")
+            {
+                <MudButton Variant="Variant.Outlined" Href="/servers">Back to servers</MudButton>
+                @if (_job.Status == "failed")
+                {
+                    <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="RetryAsync">Remove and try again</MudButton>
+                }
+            }
+        </div>
+        <pre class="job-log">@_job.Log</pre>
+        @if (_job.Status == "succeeded")
+        {
+            <MudAlert Severity="Severity.Info" Class="mt-3">
+                To deploy apps here, add it in Dokploy (Remote Servers → Create) with its WireGuard IP and your Dokploy key.
+                To publish apps through Pangolin, run a Newt connector on it.
+            </MudAlert>
+        }
+    </MudPaper>
+}
+
+@code {
+    private readonly List<BreadcrumbItem> _crumbs = [new("Servers", "/servers"), new("Add server", null, disabled: true)];
+    private string _providerId = "manual";
+    private ProviderOptions _options = ProviderOptions.None;
+    private string _name = "", _host = "", _auth = "key", _password = "", _openPorts = "", _newtId = "", _newtSecret = "";
+    private string? _location, _size, _image, _key;
+    private int _port = 22;
+    private bool _publicWeb = true, _publicSsh = true, _crowdsec = true, _copyKeys = true, _starting;
+    private JobInfo? _job;
+    private readonly CancellationTokenSource _cts = new();
+
+    private IServerProvider? Provider => Providers.FirstOrDefault(p => p.Id == _providerId);
+
+    protected override async Task OnInitializedAsync()
+    {
+        _providerId = Providers.FirstOrDefault(p => p.IsConfigured)?.Id ?? "manual";
+        (_key, var err) = await TryLoad(() => Agent.GetProvisioningKeyAsync());
+        if (err is not null) Snackbar.Add($"Host agent: {err}", Severity.Warning);
+        if (Provider is { CanCreateServers: true } p) _options = await p.GetOptionsAsync();
+    }
+
+    private async Task CopyKey()
+    {
+        await JS.InvokeVoidAsync("navigator.clipboard.writeText", _key);
+        Snackbar.Add("Key copied", Severity.Info);
+    }
+
+    private async Task StartAsync()
+    {
+        if (Provider is not { } provider) return;
+        _starting = true;
+        try
+        {
+            var target = await provider.PrepareAsync(new NewServerRequest
+            {
+                Name = _name.Trim(), ProvisioningPublicKey = _key ?? "",
+                Location = _location, Size = _size, Image = _image,
+                Host = _host, Port = _port, RootPassword = _auth == "password" ? _password : null,
+            }, _cts.Token);
+            var request = new ProvisionRequest
+            {
+                Name = _name.Trim(), Host = target.Host, Port = target.Port, Password = target.RootPassword,
+                WaitSeconds = target.WaitSeconds,
+                PublicSsh = _publicSsh, PublicWeb = _publicWeb, Crowdsec = _crowdsec, CopyAdminKeys = _copyKeys,
+                OpenPorts = _openPorts.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries),
+                NewtId = string.IsNullOrWhiteSpace(_newtId) ? null : _newtId.Trim(),
+                NewtSecret = string.IsNullOrWhiteSpace(_newtSecret) ? null : _newtSecret.Trim(),
+            };
+            _job = await Agent.ProvisionAsync(request, _cts.Token);
+            _password = "";
+            await Audit.WriteAsync(await UserAsync(), "provision-server", request.Name, true, $"{provider.Id} {target.Host}");
+            _ = PollAsync(_job.Id);
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add(e.Message, Severity.Error);
+        }
+        finally { _starting = false; }
+    }
+
+    private async Task PollAsync(string id)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_cts.Token))
+            {
+                var (job, _) = await TryLoad(() => Agent.GetJobAsync(id, _cts.Token));
+                if (job is not null) _job = job;
+                await InvokeAsync(StateHasChanged);
+                if (_job?.Status != "running") break;
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task RetryAsync()
+    {
+        var name = _job!.Target;
+        if (await ChangeAsync("remove-server", name, () => Agent.RemoveNodeAsync(name)))
+        {
+            _job = null;
+            _name = name;
+        }
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _cts.Dispose();
+    }
+}

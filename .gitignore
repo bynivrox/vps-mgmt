@@ -1,0 +1,24 @@
+# .NET build output
+bin/
+obj/
+
+# front end
+node_modules/
+nivrox/web/dist/
+
+# local settings and secrets
+.env
+*.env
+.claude/settings.local.json
+
+# editors and OS
+.vs/
+.vscode/
+.idea/
+*.user
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,107 @@
+@page "/servers/{Name}"
+@inherits ConsolePage
+@inject AgentClient Agent
+
+<PageTitle>@Name · NCC</PageTitle>
+
+<MudBreadcrumbs Items="_crumbs" Class="px-0 pt-0" />
+<div class="d-flex align-center mb-4 gap-2">
+    <MudText Typo="Typo.h4" Class="flex-grow-1">@Name</MudText>
+    <MudButtonGroup Variant="Variant.Outlined" Size="Size.Small">
+        @foreach (var (label, hours) in Ranges)
+        {
+            <MudButton Color="@(_hours == hours ? Color.Primary : Color.Default)" OnClick="@(() => SetRange(hours))">@label</MudButton>
+        }
+    </MudButtonGroup>
+    <MudButton Variant="Variant.Outlined" Href="@($"/firewall?server={Name}")" StartIcon="@Icons.Material.Filled.LocalFireDepartment">Firewall</MudButton>
+</div>
+@if (_loading) { <MudProgressLinear Indeterminate="true" Class="mb-2" /> }
+
+<MudGrid Spacing="3" Class="mb-3">
+    <MudItem xs="6" md="3"><StatCard Title="WireGuard IP" Value="@(_node?.WgIp ?? "–")" Icon="@Icons.Material.Filled.Lan" /></MudItem>
+    <MudItem xs="6" md="3"><StatCard Title="Uptime" Value="@Servers.Uptime(_now?.UptimeSeconds)" Icon="@Icons.Material.Filled.Timer" /></MudItem>
+    <MudItem xs="6" md="3"><StatCard Title="Disk /" Value="@Percent(_now?.DiskPct)" Icon="@Icons.Material.Filled.Storage" /></MudItem>
+    <MudItem xs="6" md="3"><StatCard Title="SIEM agent" Value="@(_agent?.Status ?? "–")" Hint="@_agent?.Version" Icon="@Icons.Material.Filled.Security" /></MudItem>
+</MudGrid>
+
+<MudGrid Spacing="3">
+    <MudItem xs="12" md="6">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <MudText Typo="Typo.subtitle1">CPU <span class="mud-text-secondary">· now @Percent(_now?.CpuPct)</span></MudText>
+            <Sparkline Points="_cpu" Label="CPU usage" />
+        </MudPaper>
+    </MudItem>
+    <MudItem xs="12" md="6">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <MudText Typo="Typo.subtitle1">Memory <span class="mud-text-secondary">· now @Percent(_now?.MemPct)</span></MudText>
+            <Sparkline Points="_mem" Label="Memory usage" />
+        </MudPaper>
+    </MudItem>
+    <MudItem xs="12">
+        <LoadError Source="Metrics" Error="@_metricsError" />
+        <LoadError Source="Logs" Error="@_logsError" />
+    </MudItem>
+    <MudItem xs="12" md="6">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <MudText Typo="Typo.h6" Class="mb-2">SSH logins</MudText>
+            <LogList Entries="_logins" Empty="No logins in this period." />
+        </MudPaper>
+    </MudItem>
+    <MudItem xs="12" md="6">
+        <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+            <MudText Typo="Typo.h6" Class="mb-2">Bans and SIEM alerts</MudText>
+            <LogList Entries="_security" Empty="Nothing in this period." />
+        </MudPaper>
+    </MudItem>
+</MudGrid>
+
+@code {
+    [Parameter] public string Name { get; set; } = "";
+    private static readonly (string, int)[] Ranges = [("6 h", 6), ("24 h", 24), ("7 d", 168)];
+    private List<BreadcrumbItem> _crumbs = [];
+    private int _hours = 6;
+    private bool _loading;
+    private NodeInfo? _node;
+    private ServerMetrics? _now;
+    private SecurityAgent? _agent;
+    private IReadOnlyList<MetricPoint> _cpu = [], _mem = [];
+    private IReadOnlyList<LogEntry> _logins = [], _security = [];
+    private string? _metricsError, _logsError;
+
+    protected override Task OnParametersSetAsync()
+    {
+        _crumbs = [new("Servers", "/servers"), new(Name, null, disabled: true)];
+        return LoadAsync();
+    }
+
+    private Task SetRange(int hours) { _hours = hours; return LoadAsync(); }
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        var range = TimeSpan.FromHours(_hours);
+        var nodes = TryLoad(() => Agent.GetNodesAsync());
+        var now = LoadFrom<IMetricsSource, IReadOnlyDictionary<string, ServerMetrics>>(m => m.GetCurrentAsync());
+        var cpu = LoadFrom<IMetricsSource, IReadOnlyList<MetricPoint>>(m => m.GetSeriesAsync(Name, MetricKind.Cpu, range));
+        var mem = LoadFrom<IMetricsSource, IReadOnlyList<MetricPoint>>(m => m.GetSeriesAsync(Name, MetricKind.Memory, range));
+        var logins = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.SshLogins, range, Name, 50));
+        var bans = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.Bans, range, Name, 50));
+        var siem = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.SecurityAlerts, range, Name, 50));
+        var agents = LoadFrom<ISecurityPlatform, IReadOnlyList<SecurityAgent>>(s => s.GetAgentsAsync());
+        await Task.WhenAll(nodes, now, cpu, mem, logins, bans, siem, agents);
+
+        _node = nodes.Result.Value?.FirstOrDefault(n => n.Name == Name);
+        _now = now.Result.Value?.GetValueOrDefault(Name);
+        _cpu = cpu.Result.Value ?? Array.Empty<MetricPoint>();
+        _mem = mem.Result.Value ?? Array.Empty<MetricPoint>();
+        _metricsError = now.Result.Error ?? cpu.Result.Error;
+        _logins = logins.Result.Value ?? Array.Empty<LogEntry>();
+        _security = (bans.Result.Value ?? Array.Empty<LogEntry>()).Concat(siem.Result.Value ?? Array.Empty<LogEntry>())
+            .OrderByDescending(e => e.Time).Take(50).ToList();
+        _logsError = logins.Result.Error ?? bans.Result.Error;
+        _agent = agents.Result.Value?.FirstOrDefault(a => a.Name == Name);
+        _loading = false;
+    }
+
+    private static string Percent(double? v) => v is null ? "–" : $"{v:0}%";
+}

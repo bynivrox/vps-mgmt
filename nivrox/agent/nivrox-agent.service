@@ -1,0 +1,16 @@
+[Unit]
+Description=Nivrox host agent (unix socket for the console container)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/vps-mgmt/nivrox-agent.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+# needs root: it runs mgmt, ufw, cscli and SSH with the provisioning key
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

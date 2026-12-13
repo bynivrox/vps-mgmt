@@ -1,0 +1,32 @@
+@* Product logo from the Dashboard Icons collection (or a self-hosted copy: ICON_BASE_URL).
+   Falls back to a plain Material icon when there's no slug, icons are off, or the logo doesn't load. *@
+@inject IConfiguration Config
+
+@if (Url is { } url)
+{
+    <img src="@url" alt="@Alt" width="@Size" height="@Size" class="product-icon" loading="lazy"
+         onerror="this.style.display='none';this.nextElementSibling.style.display='inline-flex'" />
+    <span class="product-icon-fallback" style="display:none"><MudIcon Icon="@Fallback" Style="@($"font-size:{Size}px")" /></span>
+}
+else
+{
+    <MudIcon Icon="@Fallback" Style="@($"font-size:{Size}px")" />
+}
+
+@code {
+    [Parameter] public string? Slug { get; set; }
+    [Parameter] public string Fallback { get; set; } = Icons.Material.Filled.Extension;
+    [Parameter] public int Size { get; set; } = 20;
+    [Parameter] public string Alt { get; set; } = "";
+
+    // default: the public CDN of homarr-labs/dashboard-icons; set ICON_BASE_URL=off to never load remote images
+    private string? Url
+    {
+        get
+        {
+            var baseUrl = Config["ICON_BASE_URL"] ?? "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg";
+            if (string.IsNullOrWhiteSpace(Slug) || baseUrl.Equals("off", StringComparison.OrdinalIgnoreCase)) return null;
+            return $"{baseUrl.TrimEnd('/')}/{Uri.EscapeDataString(Slug)}.svg";
+        }
+    }
+}

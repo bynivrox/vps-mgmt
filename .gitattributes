@@ -1,0 +1,5 @@
+# everything here runs on Linux (bash, Docker, Python): keep LF line endings even in Windows checkouts
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary

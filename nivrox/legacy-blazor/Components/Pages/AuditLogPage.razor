@@ -1,0 +1,36 @@
+@page "/audit"
+@inherits ConsolePage
+
+<PageTitle>Audit log · NCC</PageTitle>
+
+<MudText Typo="Typo.h4" Class="mb-1">Audit log</MudText>
+<MudText Typo="Typo.body2" Class="mud-text-secondary mb-4">
+    Every change made from the console. The host agent keeps its own record in /var/log/nivrox-agent.log on the management VPS.
+</MudText>
+
+<MudTable Items="_entries" Dense="true" Hover="true" Elevation="0" Outlined="true">
+    <HeaderContent><MudTh>Time</MudTh><MudTh>User</MudTh><MudTh>Action</MudTh><MudTh>Target</MudTh><MudTh>Result</MudTh></HeaderContent>
+    <RowTemplate>
+        <MudTd DataLabel="Time">@context.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")</MudTd>
+        <MudTd DataLabel="User">@context.User</MudTd>
+        <MudTd DataLabel="Action"><code>@context.Action</code></MudTd>
+        <MudTd DataLabel="Target">@context.Target</MudTd>
+        <MudTd DataLabel="Result">
+            @if (context.Ok)
+            {
+                <MudIcon Icon="@Icons.Material.Filled.Check" Color="Color.Success" Size="Size.Small" />
+            }
+            else
+            {
+                <MudTooltip Text="@(context.Detail ?? "")"><MudIcon Icon="@Icons.Material.Filled.Close" Color="Color.Error" Size="Size.Small" /></MudTooltip>
+            }
+        </MudTd>
+    </RowTemplate>
+    <NoRecordsContent><MudText Class="pa-2">Nothing has been changed from the console yet.</MudText></NoRecordsContent>
+    <PagerContent><MudTablePager PageSizeOptions="new[] { 50, 100, 300 }" /></PagerContent>
+</MudTable>
+
+@code {
+    private IReadOnlyList<AuditEntry> _entries = [];
+    protected override async Task OnInitializedAsync() => _entries = await Audit.ReadLatestAsync();
+}

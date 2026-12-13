@@ -1,0 +1,8 @@
+<MudAlert Severity="Severity.Info" Variant="Variant.Outlined" Dense="true" Class="my-2">
+    @What isn't connected yet. @Hint
+</MudAlert>
+
+@code {
+    [Parameter, EditorRequired] public string What { get; set; } = "";
+    [Parameter] public string Hint { get; set; } = "Add its settings to /opt/nivrox/.env and run: cd /opt/nivrox && docker compose up -d";
+}

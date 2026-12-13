@@ -1,0 +1,9 @@
+@if (!string.IsNullOrEmpty(Error))
+{
+    <MudAlert Severity="Severity.Warning" Dense="true" Class="my-2">@Source: @Error</MudAlert>
+}
+
+@code {
+    [Parameter] public string Source { get; set; } = "";
+    [Parameter] public string? Error { get; set; }
+}

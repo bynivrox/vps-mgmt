@@ -1,0 +1,23 @@
+@if (Entries.Count == 0)
+{
+    <MudText Typo="Typo.body2" Class="mud-text-secondary">@Empty</MudText>
+}
+else
+{
+    <div class="log-list">
+        @foreach (var e in Entries)
+        {
+            <div class="log-line">
+                <span class="mud-text-secondary">@e.Time.ToLocalTime().ToString("dd MMM HH:mm")</span>
+                @if (ShowServer) { <b class="ml-1">@e.Server</b> }
+                <span class="ml-1">@e.Message</span>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    [Parameter] public IReadOnlyList<LogEntry> Entries { get; set; } = [];
+    [Parameter] public string Empty { get; set; } = "Nothing to show.";
+    [Parameter] public bool ShowServer { get; set; }
+}

@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# mgmt — manage the VPSes attached to this management VPS.
+#   mgmt add-node <name>        allocate a WireGuard IP and print a bootstrap token
+#   mgmt list                   nodes, WireGuard IPs and last handshake
+#   mgmt remove-node <name>     revoke a node's WireGuard access
+#   mgmt set-dokploy-key "<ssh public key>"   key included in future tokens
+#   mgmt status                 health of the whole management stack
+#   mgmt setup-token            show Pangolin's initial setup token
+#   mgmt local-dokploy on|off   expose Dokploy on 127.0.0.1:3000 for an SSH tunnel
+#   mgmt alerts-email --to E --smtp-host H:587 --smtp-user U [--from F]   e-mail alerts
+#   mgmt set-siem --ip <siem wg ip> --password <enroll pw>   connect the Wazuh SIEM VPS
+#   mgmt siem-password          print the Wazuh agent enrollment password
+set -Eeuo pipefail
+
+STATE=/etc/vps-mgmt
+NODES="$STATE/nodes"
+WG_IF=wg-mgmt
+NODE_SCRIPT=/opt/vps-mgmt/node-bootstrap.sh
+
+die()  { echo "error: $*" >&2; exit 1; }
+warn() { echo "warning: $*" >&2; }
+[ "$(id -u)" -eq 0 ] || die "run as root"
+[ -r "$STATE/mgmt.env" ] || die "$STATE/mgmt.env missing — run install.sh first"
+# shellcheck disable=SC1091
+. "$STATE/mgmt.env"
+
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "name must be lowercase letters, digits, dashes (max 31)"; }
+
+# read KEY=VALUE from a node file without executing it
+node_field() { awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$1"; }
+
+render_wg() {
+  local tmp f
+  tmp=$(mktemp)
+  {
+    echo "# Managed by 'mgmt' — do not edit by hand (mgmt add-node / remove-node)"
+    echo "[Interface]"
+    echo "Address = ${WG_NET}.1/24"
+    echo "ListenPort = ${WG_PORT}"
+    echo "PrivateKey = $(cat "$STATE/wg-mgmt.key")"
+    for f in "$NODES"/*.conf; do
+      [ -e "$f" ] || continue
+      echo
+      echo "# node: $(node_field "$f" NAME)"
+      echo "[Peer]"
+      echo "PublicKey = $(node_field "$f" PUBKEY)"
+      echo "PresharedKey = $(node_field "$f" PSK)"
+      echo "AllowedIPs = $(node_field "$f" IP)/32"
+    done
+  } > "$tmp"
+  install -d -m 700 /etc/wireguard
+  install -m 600 "$tmp" "/etc/wireguard/${WG_IF}.conf"
+  rm -f "$tmp"
+  if ip link show "$WG_IF" >/dev/null 2>&1; then
+    wg syncconf "$WG_IF" <(wg-quick strip "$WG_IF")
+  fi
+}
+
+next_ip() {
+  local i used
+  used=$(cat "$NODES"/*.conf 2>/dev/null | awk -F= '$1=="IP"{print $2}')
+  for i in $(seq 2 254); do
+    grep -qx "${WG_NET}.$i" <<< "$used" || { echo "${WG_NET}.$i"; return; }
+  done
+  die "no free IPs left in ${WG_NET}.0/24"
+}
+
+cmd_add() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: mgmt add-node <name>"
+  valid_name "$name"
+  [ -e "$NODES/$name.conf" ] && die "node '$name' already exists (mgmt remove-node $name to re-create)"
+  local ip priv pub psk dokploy_key token
+  ip=$(next_ip)
+  priv=$(wg genkey); pub=$(wg pubkey <<< "$priv"); psk=$(wg genpsk)
+  ( umask 077
+    printf 'NAME=%s\nIP=%s\nPUBKEY=%s\nPSK=%s\nCREATED=%s\n' "$name" "$ip" "$pub" "$psk" "$(date -Is)" > "$NODES/$name.conf" )
+  render_wg
+  dokploy_key=$(cat "$STATE/dokploy.pub" 2>/dev/null || true)
+  local wazuh_pw=""
+  if [ -r "$STATE/siem.env" ]; then wazuh_pw=$(node_field "$STATE/siem.env" SIEM_PASSWORD); fi
+  [ -n "$dokploy_key" ] || warn "no Dokploy key set yet (mgmt set-dokploy-key ...) — node won't be manageable by Dokploy until you add it"
+  token=$(printf 'V=1\nNODE_NAME=%s\nNODE_WG_IP=%s\nNODE_WG_PRIVKEY=%s\nWG_PSK=%s\nMGMT_WG_PUBKEY=%s\nMGMT_WG_ENDPOINT=%s:%s\nMGMT_WG_IP=%s.1\nWG_NET_CIDR=%s.0/24\nPANGOLIN_URL=https://%s\nDOKPLOY_PUBKEY=%s\nWAZUH_PASSWORD=%s\n' \
+    "$name" "$ip" "$priv" "$psk" "$(cat "$STATE/wg-mgmt.pub")" "$PUBLIC_IP" "$WG_PORT" "$WG_NET" "$WG_NET" "$PANGOLIN_HOST" "$dokploy_key" "$wazuh_pw" \
+    | gzip -9 | base64 -w0)
+  unset priv
+  cat <<EOF
+Node '$name' registered → WireGuard IP $ip
+
+The token below contains the node's private key: treat it like a password.
+It is shown once and not stored here (re-create the node if you lose it).
+
+1) Copy the bootstrap script to the new VPS:
+     scp $NODE_SCRIPT root@<new-vps>:/root/
+
+2) On the new VPS, as root (the leading space keeps it out of shell history):
+      bash /root/node-bootstrap.sh --token '$token'
+   or save the token to /root/node.token and use  --token-file /root/node.token
+
+   Options: --no-public-ssh  --no-public-web  --open-port 8080
+            --newt-id <id> --newt-secret <secret>   (Pangolin site connector)
+
+3) In Dokploy → Remote Servers → Create Server with IP $ip, user root,
+   then Setup Server.
+EOF
+}
+
+cmd_list() {
+  local f now hs name ip pub ago
+  now=$(date +%s)
+  declare -A shake=()
+  if ip link show "$WG_IF" >/dev/null 2>&1; then
+    while read -r k t; do shake[$k]=$t; done < <(wg show "$WG_IF" latest-handshakes)
+  fi
+  printf '%-20s %-15s %s\n' NAME WG-IP LAST-HANDSHAKE
+  for f in "$NODES"/*.conf; do
+    [ -e "$f" ] || { echo "(no nodes yet — mgmt add-node <name>)"; return; }
+    name=$(node_field "$f" NAME); ip=$(node_field "$f" IP); pub=$(node_field "$f" PUBKEY)
+    hs=${shake[$pub]:-0}
+    if [ "$hs" -eq 0 ]; then ago="never"; else ago="$(( (now - hs) ))s ago"; fi
+    printf '%-20s %-15s %s\n' "$name" "$ip" "$ago"
+  done
+}
+
+cmd_remove() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: mgmt remove-node <name>"
+  valid_name "$name"
+  [ -e "$NODES/$name.conf" ] || die "no node '$name'"
+  rm -f "$NODES/$name.conf"
+  render_wg
+  echo "Node '$name' removed from WireGuard. Also remove it in Dokploy (Remote Servers)"
+  echo "and Pangolin (Sites), and delete the Dokploy key from its authorized_keys if it lives on."
+}
+
+cmd_set_key() {
+  local key="${1:-}"
+  [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))\ [A-Za-z0-9+/=]+(\ [^\n]*)?$ ]] \
+    || die "usage: mgmt set-dokploy-key \"ssh-ed25519 AAAA... comment\""
+  ( umask 077; printf '%s\n' "$key" > "$STATE/dokploy.pub" )
+  echo "Dokploy key saved; it will be included in new tokens."
+  echo "For nodes bootstrapped earlier, add it to their /root/.ssh/authorized_keys as:"
+  echo "  from=\"${WG_NET}.1\" $key"
+}
+
+cmd_status() {
+  local c
+  echo "== WireGuard ($WG_IF)"; wg show "$WG_IF" 2>/dev/null | sed -n '1,4p' || echo "  DOWN"
+  echo; echo "== Containers"
+  for c in pangolin gerbil traefik grafana prometheus loki ingest; do
+    printf '  %-12s %s\n' "$c" "$(docker inspect -f '{{.State.Status}}{{if .State.Health}} ({{.State.Health.Status}}){{end}}' "$c" 2>/dev/null || echo missing)"
+  done
+  printf '  %-12s %s\n' dokploy "$(docker service ls --filter name=dokploy --format '{{.Name}}={{.Replicas}}' | tr '\n' ' ')"
+  if docker ps -a --format '{{.Names}}' | grep -qx dokploy-traefik; then
+    echo "  !! dokploy-traefik exists — it conflicts with Pangolin on 80/443 (vps-guard removes it)"
+  fi
+  if docker service inspect dokploy --format '{{range .Spec.EndpointSpec.Ports}}{{.PublishedPort}} {{end}}' 2>/dev/null | grep -qw 3000; then
+    echo "  !! Dokploy port 3000 is published (blocked publicly by vps-guard, but unpublish it: docker service update --publish-rm 3000 dokploy)"
+  fi
+  echo; echo "== Firewall"
+  ufw status | sed 's/^/  /'
+  echo "  DOCKER-USER:"; iptables -S DOCKER-USER | sed 's/^/    /'
+  echo; echo "== Services"
+  for c in alloy fail2ban crowdsec crowdsec-firewall-bouncer wazuh-agent vps-guard.timer "wg-quick@$WG_IF"; do printf '  %-18s %s\n' "$c" "$(systemctl is-active "$c")"; done
+  if command -v cscli >/dev/null 2>&1; then
+    echo; echo "== CrowdSec"; echo "  active bans: $(cscli decisions list -o raw 2>/dev/null | tail -n +2 | wc -l)"
+  fi
+  if [ -r "$STATE/siem.env" ]; then echo "  SIEM relay → $(node_field "$STATE/siem.env" SIEM_IP)"; fi
+  echo; echo "== Nodes"; cmd_list | sed 's/^/  /'
+}
+
+cmd_setup_token() {
+  docker logs pangolin 2>&1 | grep -iA3 'setup token' | tail -4 || echo "no token in logs (already used, or logs rotated)"
+}
+
+cmd_local_dokploy() {
+  case "${1:-}" in
+    on)
+      docker rm -f dokploy-local >/dev/null 2>&1 || true
+      docker run -d --name dokploy-local --restart unless-stopped --network dokploy-network \
+        -p 127.0.0.1:3000:3000 alpine/socat TCP-LISTEN:3000,fork,reuseaddr TCP:dokploy:3000 >/dev/null
+      echo "Dokploy on 127.0.0.1:3000 of this VPS. From your PC:"
+      echo "  ssh -L 3000:127.0.0.1:3000 root@${PUBLIC_IP}   then open http://localhost:3000"
+      echo "Turn off when done: mgmt local-dokploy off" ;;
+    off) docker rm -f dokploy-local >/dev/null 2>&1 && echo "removed" || echo "not running" ;;
+    *) die "usage: mgmt local-dokploy on|off" ;;
+  esac
+}
+
+set_env() { # set_env FILE KEY VALUE  (single-quoted so compose takes it literally)
+  local f="$1" k="$2" v="$3" tmp
+  [[ "$v" != *"'"* ]] || die "$k must not contain a single quote"
+  tmp=$(mktemp); touch "$f"
+  grep -v "^$k=" "$f" > "$tmp" || true
+  printf "%s='%s'\n" "$k" "$v" >> "$tmp"
+  install -m 600 "$tmp" "$f"; rm -f "$tmp"
+}
+
+cmd_set_siem() {
+  local ip="" pw="" O=/opt/observability
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ip) ip="${2:-}"; shift 2;; --password) pw="${2:-}"; shift 2;;
+      *) die "usage: mgmt set-siem --ip <siem wireguard ip> --password <enrollment password>";;
+    esac
+  done
+  [[ "$ip" =~ ^${WG_NET//./\.}\.([2-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-4])$ ]] || die "--ip must be a node IP in ${WG_NET}.0/24"
+  [[ "$pw" =~ ^[A-Za-z0-9]{16,64}$ ]] || die "--password must be the enrollment password printed by install-siem.sh"
+  ( umask 077; printf 'SIEM_IP=%s\nSIEM_PASSWORD=%s\n' "$ip" "$pw" > "$STATE/siem.env" )
+  install -d -m 755 "$O/ingest/stream.d"
+  cat > "$O/ingest/stream.d/wazuh.conf" <<EOF
+# Wazuh agents → manager on the SIEM VPS (over WireGuard). Managed by 'mgmt set-siem'.
+server { listen 1514; proxy_pass ${ip}:1514; proxy_connect_timeout 5s; proxy_timeout 1h; }
+server { listen 1515; proxy_pass ${ip}:1515; proxy_connect_timeout 5s; proxy_timeout 5m; }
+EOF
+  chmod 644 "$O/ingest/stream.d/wazuh.conf"
+  docker restart ingest >/dev/null
+  echo "Agent relay active: ${WG_NET}.1:1514/1515 → ${ip}"
+  if [ -f /opt/nivrox/.env ]; then
+    ( O=/opt/nivrox; set_env "$O/.env" WAZUH_API_URL "https://${ip}:55000"; cd "$O" && docker compose up -d >/dev/null )
+    echo "Console: WAZUH_API_URL set (add the API password with install-nivrox.sh --configure)"
+  fi
+  # agent on the management VPS itself (the most valuable machine to watch)
+  # shellcheck disable=SC1091
+  VPS_MGMT_LIB_ONLY=1 . "$NODE_SCRIPT"
+  install_wazuh_agent "mgmt-$(hostname -s)" "${WG_NET}.1" "$pw"
+  cat <<EOF
+
+New nodes from 'mgmt add-node' now get the Wazuh agent automatically.
+Existing nodes:  bash node-bootstrap.sh --wazuh-only --wazuh-password $pw
+Pangolin (Local site), HTTPS resource with auth ON:  siem.${BASE_DOMAIN}  →  https://${ip}:443
+EOF
+}
+
+cmd_siem_password() {
+  [ -r "$STATE/siem.env" ] || die "no SIEM connected (mgmt set-siem ...)"
+  node_field "$STATE/siem.env" SIEM_PASSWORD
+}
+
+cmd_alerts_email() {
+  local to="" host="" user="" from="" pw="${SMTP_PASSWORD:-}" O=/opt/observability
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --to) to="${2:-}"; shift 2;; --smtp-host) host="${2:-}"; shift 2;;
+      --smtp-user) user="${2:-}"; shift 2;; --from) from="${2:-}"; shift 2;;
+      *) die "usage: mgmt alerts-email --to you@x --smtp-host smtp.x:587 --smtp-user user [--from alerts@x]";;
+    esac
+  done
+  [[ "$to" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] || die "--to must be one e-mail address"
+  [[ "$host" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "--smtp-host must be host:port (587 is usually allowed; many VPS providers block 25 and 465)"
+  [ -n "$user" ] || die "--smtp-user is required"
+  from="${from:-$user}"
+  if [ -z "$pw" ]; then read -r -s -p "SMTP password for $user: " pw </dev/tty; echo; fi
+  [ -n "$pw" ] || die "empty SMTP password"
+  set_env "$O/.env" SMTP_ENABLED true
+  set_env "$O/.env" SMTP_HOST "$host"
+  set_env "$O/.env" SMTP_USER "$user"
+  set_env "$O/.env" SMTP_PASSWORD "$pw"
+  set_env "$O/.env" SMTP_FROM "$from"
+  set_env "$O/.env" ALERT_EMAIL "$to"
+  cat > "$O/grafana/provisioning/alerting/contact-points.yml" <<'EOF'
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: alert-email
+    receivers:
+      - uid: alert-email
+        type: email
+        settings:
+          addresses: ${ALERT_EMAIL}
+          singleEmail: true
+EOF
+  cat > "$O/grafana/provisioning/alerting/policies.yml" <<'EOF'
+apiVersion: 1
+policies:
+  - orgId: 1
+    receiver: alert-email
+    group_by: ["alertname", "instance", "node"]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h
+EOF
+  chmod o+r "$O/grafana/provisioning/alerting/"*.yml
+  (cd "$O" && docker compose up -d grafana >/dev/null)
+  echo "Alerts go to $to via $host. Send a test: Grafana → Alerting → Contact points → alert-email → Test."
+}
+
+case "${1:-}" in
+  alerts-email)    shift; cmd_alerts_email "$@";;
+  set-siem)        shift; cmd_set_siem "$@";;
+  siem-password)   cmd_siem_password;;
+  add-node)        shift; cmd_add "$@";;
+  list|ls)         cmd_list;;
+  remove-node|rm)  shift; cmd_remove "$@";;
+  set-dokploy-key) shift; cmd_set_key "$*";;
+  status)          cmd_status;;
+  setup-token)     cmd_setup_token;;
+  local-dokploy)   shift; cmd_local_dokploy "$@";;
+  _render-wg)      render_wg;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+esac

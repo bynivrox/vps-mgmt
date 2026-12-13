@@ -1,0 +1,119 @@
+@page "/security"
+@inherits ConsolePage
+
+<PageTitle>Security · NCC</PageTitle>
+
+<div class="d-flex align-center mb-4">
+    <MudText Typo="Typo.h4" Class="flex-grow-1">Security</MudText>
+    <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="LoadAsync" Disabled="_loading">Refresh</MudButton>
+</div>
+@if (_loading) { <MudProgressLinear Indeterminate="true" Class="mb-2" /> }
+
+<MudTabs Elevation="0" Outlined="true" Rounded="true" PanelClass="pa-4" @bind-ActivePanelIndex="_tab">
+    <MudTabPanel Text="@($"Banned IPs ({_bans.Count})")" Icon="@Icons.Material.Filled.Block">
+        @if (Hub.Get<IBanManager>() is null)
+        {
+            <NotConnected What="CrowdSec" Hint="It's reached through the host agent: check that nivrox-agent is running on the management VPS." />
+        }
+        else
+        {
+            <div class="d-flex align-center gap-2 mb-3"><ProductIcon Slug="crowdsec" Fallback="@Icons.Material.Filled.Block" Size="22" /><MudText Typo="Typo.subtitle1">CrowdSec bans on the management VPS</MudText></div>
+            <LoadError Source="CrowdSec" Error="@_bansError" />
+            <div class="d-flex gap-2 align-start mb-3 flex-wrap">
+                <MudTextField T="string" @bind-Value="_banIp" Label="IP address" Variant="Variant.Outlined" Margin="Margin.Dense" Style="max-width:220px" />
+                <MudSelect T="string" @bind-Value="_banFor" Label="Duration" Variant="Variant.Outlined" Margin="Margin.Dense" Style="max-width:140px">
+                    <MudSelectItem T="string" Value="@("4h")">4 hours</MudSelectItem>
+                    <MudSelectItem T="string" Value="@("24h")">24 hours</MudSelectItem>
+                    <MudSelectItem T="string" Value="@("7d")">7 days</MudSelectItem>
+                    <MudSelectItem T="string" Value="@("365d")">1 year</MudSelectItem>
+                </MudSelect>
+                <MudTextField T="string" @bind-Value="_banReason" Label="Reason" Variant="Variant.Outlined" Margin="Margin.Dense" Style="max-width:280px" />
+                <MudButton Variant="Variant.Filled" Color="Color.Error" OnClick="BanAsync" Class="mt-1" StartIcon="@Icons.Material.Filled.Block">Ban</MudButton>
+            </div>
+            <MudTable Items="_bans" Dense="true" Hover="true" Elevation="0" Filter="@(b => string.IsNullOrEmpty(_search) || b.Ip.Contains(_search) || (b.Scenario ?? "").Contains(_search))">
+                <ToolBarContent>
+                    <MudSpacer />
+                    <MudTextField T="string" @bind-Value="_search" Placeholder="Filter" Adornment="Adornment.Start" AdornmentIcon="@Icons.Material.Filled.Search" Immediate="true" Margin="Margin.Dense" Style="max-width:260px" />
+                </ToolBarContent>
+                <HeaderContent><MudTh>IP</MudTh><MudTh>Reason</MudTh><MudTh>Source</MudTh><MudTh>Remaining</MudTh><MudTh></MudTh></HeaderContent>
+                <RowTemplate>
+                    <MudTd DataLabel="IP"><code>@context.Ip</code> @context.Country</MudTd>
+                    <MudTd DataLabel="Reason">@context.Scenario</MudTd>
+                    <MudTd DataLabel="Source">@context.Origin</MudTd>
+                    <MudTd DataLabel="Remaining">@context.Duration</MudTd>
+                    <MudTd Style="text-align:right"><MudButton Size="Size.Small" OnClick="@(() => UnbanAsync(context.Ip))">Unban</MudButton></MudTd>
+                </RowTemplate>
+                <NoRecordsContent><MudText Class="pa-2">No active bans.</MudText></NoRecordsContent>
+                <PagerContent><MudTablePager PageSizeOptions="new[] { 25, 50, 100 }" /></PagerContent>
+            </MudTable>
+            <MudText Typo="Typo.caption" Class="mud-text-secondary">
+                Includes bans from the CrowdSec community blocklist (origin CAPI / lists). The WireGuard network is never banned.
+            </MudText>
+        }
+    </MudTabPanel>
+
+    <MudTabPanel Text="fail2ban" Icon="@Icons.Material.Filled.Gavel">
+        <LoadError Source="Loki" Error="@_logsError" />
+        <LogList Entries="_f2b" ShowServer="true" Empty="No fail2ban bans in the last 24 hours." />
+    </MudTabPanel>
+
+    <MudTabPanel Text="SSH failures" Icon="@Icons.Material.Filled.Key">
+        <LogList Entries="_sshFail" ShowServer="true" Empty="No failed SSH logins in the last 24 hours." />
+    </MudTabPanel>
+
+    <MudTabPanel Text="SIEM alerts" Icon="@Icons.Material.Filled.Security">
+        @if (Hub.Get<ISecurityPlatform>() is null)
+        {
+            <NotConnected What="Wazuh" Hint="Set WAZUH_API_URL, WAZUH_API_USER and WAZUH_API_PASSWORD in /opt/nivrox/.env." />
+        }
+        <div class="d-flex align-center gap-2 mb-2"><ProductIcon Slug="wazuh" Fallback="@Icons.Material.Filled.Security" Size="22" /><MudText Typo="Typo.body2" Class="mud-text-secondary">Wazuh alerts of level 10 and higher, last 24 hours.</MudText></div>
+        <LogList Entries="_siem" ShowServer="false" Empty="No high-level SIEM alerts." />
+    </MudTabPanel>
+</MudTabs>
+
+@code {
+    private int _tab;
+    private bool _loading;
+    private IReadOnlyList<BanDecision> _bans = [];
+    private IReadOnlyList<LogEntry> _f2b = [], _sshFail = [], _siem = [];
+    private string? _bansError, _logsError, _search;
+    private string _banIp = "", _banFor = "24h", _banReason = "";
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        var day = TimeSpan.FromHours(24);
+        var bans = LoadFrom<IBanManager, IReadOnlyList<BanDecision>>(b => b.GetBansAsync());
+        var f2b = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.Bans, day, limit: 200));
+        var ssh = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.SshFailures, day, limit: 200));
+        var siem = LoadFrom<ILogSource, IReadOnlyList<LogEntry>>(l => l.QueryAsync(LogKind.SecurityAlerts, day, limit: 200));
+        await Task.WhenAll(bans, f2b, ssh, siem);
+        _bans = bans.Result.Value ?? Array.Empty<BanDecision>();
+        _bansError = bans.Result.Error;
+        _f2b = f2b.Result.Value ?? Array.Empty<LogEntry>();
+        _sshFail = ssh.Result.Value ?? Array.Empty<LogEntry>();
+        _siem = siem.Result.Value ?? Array.Empty<LogEntry>();
+        _logsError = f2b.Result.Error ?? ssh.Result.Error ?? siem.Result.Error;
+        _loading = false;
+    }
+
+    private async Task BanAsync()
+    {
+        if (Hub.Get<IBanManager>() is not { } mgr) return;
+        var ip = _banIp.Trim();
+        if (await ChangeAsync("ban-ip", ip, () => mgr.BanAsync(ip, _banFor, _banReason), $"{ip} banned for {_banFor}"))
+        {
+            _banIp = _banReason = "";
+            await LoadAsync();
+        }
+    }
+
+    private async Task UnbanAsync(string ip)
+    {
+        if (Hub.Get<IBanManager>() is not { } mgr) return;
+        if (await ChangeAsync("unban-ip", ip, () => mgr.UnbanAsync(ip), $"{ip} unbanned"))
+            await LoadAsync();
+    }
+}

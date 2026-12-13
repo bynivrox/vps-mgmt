@@ -1,0 +1,112 @@
+@page "/servers"
+@inherits ConsolePage
+@inject AgentClient Agent
+@inject NavigationManager Nav
+
+<PageTitle>Servers · NCC</PageTitle>
+
+<div class="d-flex align-center mb-4 gap-2">
+    <MudText Typo="Typo.h4" Class="flex-grow-1">Servers</MudText>
+    <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Refresh" OnClick="LoadAsync" Disabled="_loading">Refresh</MudButton>
+    <MudButton Variant="Variant.Filled" Color="Color.Primary" StartIcon="@Icons.Material.Filled.Add" Href="/servers/new">Add server</MudButton>
+</div>
+@if (_loading) { <MudProgressLinear Indeterminate="true" Class="mb-2" /> }
+<LoadError Source="Host agent" Error="@_error" />
+<LoadError Source="Metrics" Error="@_metricsError" />
+
+<MudTable Items="_nodes" Hover="true" Elevation="0" Outlined="true" OnRowClick="@((TableRowClickEventArgs<NodeInfo> e) => Nav.NavigateTo($"/servers/{e.Item!.Name}"))" RowClass="cursor-pointer">
+    <HeaderContent>
+        <MudTh>Name</MudTh>
+        <MudTh>WireGuard</MudTh>
+        <MudTh>CPU</MudTh>
+        <MudTh>Memory</MudTh>
+        <MudTh>Disk</MudTh>
+        <MudTh>Uptime</MudTh>
+        <MudTh>SIEM</MudTh>
+        <MudTh></MudTh>
+    </HeaderContent>
+    <RowTemplate>
+        @{ var m = _metrics?.GetValueOrDefault(context.Name); }
+        <MudTd DataLabel="Name">
+            <div class="d-flex align-center gap-2">
+                <MudIcon Icon="@Icons.Material.Filled.Circle" Size="Size.Small" Color="@(m is null ? Color.Error : Color.Success)" Style="font-size:.7rem" />
+                <b>@context.Name</b>
+                @if (context.Role != "node") { <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@context.Role</MudChip> }
+            </div>
+        </MudTd>
+        <MudTd DataLabel="WireGuard">
+            <MudText Typo="Typo.body2">@context.WgIp</MudText>
+            <MudText Typo="Typo.caption" Class="mud-text-secondary">@Handshake(context)</MudText>
+        </MudTd>
+        <MudTd DataLabel="CPU"><Pct Value="m?.CpuPct" /></MudTd>
+        <MudTd DataLabel="Memory"><Pct Value="m?.MemPct" /></MudTd>
+        <MudTd DataLabel="Disk"><Pct Value="m?.DiskPct" /></MudTd>
+        <MudTd DataLabel="Uptime">@Uptime(m?.UptimeSeconds)</MudTd>
+        <MudTd DataLabel="SIEM">@Siem(context.Name)</MudTd>
+        <MudTd Style="text-align:right">
+            @if (context.Role != "management")
+            {
+                <span @onclick:stopPropagation="true">
+                    @if (_confirm == context.Name)
+                    {
+                        <MudButton Size="Size.Small" Color="Color.Error" Variant="Variant.Filled" OnClick="@(() => RemoveAsync(context.Name))">Remove</MudButton>
+                        <MudButton Size="Size.Small" OnClick="@(() => _confirm = null)">Cancel</MudButton>
+                    }
+                    else
+                    {
+                        <MudTooltip Text="Revoke this server's WireGuard access">
+                            <MudIconButton Icon="@Icons.Material.Filled.DeleteOutline" Size="Size.Small" OnClick="@(() => _confirm = context.Name)" aria-label="Remove server" />
+                        </MudTooltip>
+                    }
+                </span>
+            }
+        </MudTd>
+    </RowTemplate>
+    <NoRecordsContent>
+        <MudText Class="pa-4">No servers yet. Click <b>Add server</b> to connect your first VPS.</MudText>
+    </NoRecordsContent>
+</MudTable>
+
+<MudText Typo="Typo.caption" Class="mud-text-secondary mt-2 d-block">
+    Removing a server revokes its WireGuard access. Remove it in Dokploy and Pangolin too, and delete it at your provider.
+</MudText>
+
+@code {
+    private bool _loading;
+    private IReadOnlyList<NodeInfo> _nodes = [];
+    private IReadOnlyDictionary<string, ServerMetrics>? _metrics;
+    private Dictionary<string, string> _siem = new();
+    private string? _error, _metricsError, _confirm;
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        var nodes = TryLoad(() => Agent.GetNodesAsync());
+        var metrics = LoadFrom<IMetricsSource, IReadOnlyDictionary<string, ServerMetrics>>(m => m.GetCurrentAsync());
+        var agents = LoadFrom<ISecurityPlatform, IReadOnlyList<SecurityAgent>>(s => s.GetAgentsAsync());
+        await Task.WhenAll(nodes, metrics, agents);
+        (var n, _error) = nodes.Result;
+        _nodes = n ?? Array.Empty<NodeInfo>();
+        (_metrics, _metricsError) = metrics.Result;
+        _siem = (agents.Result.Value ?? Array.Empty<SecurityAgent>()).GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Status);
+        _loading = false;
+    }
+
+    private async Task RemoveAsync(string name)
+    {
+        _confirm = null;
+        if (await ChangeAsync("remove-server", name, () => Agent.RemoveNodeAsync(name), $"{name} removed"))
+            await LoadAsync();
+    }
+
+    private string Siem(string name) => _siem.TryGetValue(name, out var s) ? s : (_siem.Count == 0 ? "–" : "no agent");
+
+    private static string Handshake(NodeInfo n) => n.Role == "management" ? "this server"
+        : n.HandshakeAgeSeconds is null ? "never connected"
+        : n.HandshakeAgeSeconds < 180 ? "connected" : $"last seen {n.HandshakeAgeSeconds / 60} min ago";
+
+    internal static string Uptime(double? s) => s is null ? "–"
+        : s < 3600 ? $"{(int)(s / 60)} min" : s < 172800 ? $"{(int)(s / 3600)} h" : $"{(int)(s / 86400)} d";
+}

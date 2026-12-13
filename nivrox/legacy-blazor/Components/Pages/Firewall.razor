@@ -1,0 +1,140 @@
+@page "/firewall"
+@inherits ConsolePage
+@inject AgentClient Agent
+
+<PageTitle>Firewall · NCC</PageTitle>
+
+<MudText Typo="Typo.h4" Class="mb-1">Firewall</MudText>
+<MudText Typo="Typo.body2" Class="mud-text-secondary mb-4">
+    Public ports per server. Base ports (SSH, web, WireGuard, Wazuh) are managed by the installer and can't be removed here;
+    the extra ports below apply to both UFW and the Docker guard. Everything else stays closed.
+</MudText>
+
+<MudGrid Spacing="3">
+    <MudItem xs="12" md="4">
+        <MudPaper Outlined="true" Elevation="0">
+            <MudStack Spacing="0" Class="pa-2">
+                @foreach (var n in _nodes)
+                {
+                    var name = n.Name;
+                    <MudButton FullWidth="true" Class="justify-start py-2" Disabled="@(!n.Managed)"
+                               Variant="@(_server == name ? Variant.Filled : Variant.Text)"
+                               Color="@(_server == name ? Color.Primary : Color.Default)"
+                               StartIcon="@(n.Managed ? Icons.Material.Filled.Dns : Icons.Material.Filled.Lock)"
+                               OnClick="@(() => SelectAsync(name))">
+                        <span style="text-align:left">@name<br /><small>@(n.Managed ? n.WgIp : "not provisioned by the console")</small></span>
+                    </MudButton>
+                }
+            </MudStack>
+        </MudPaper>
+    </MudItem>
+    <MudItem xs="12" md="8">
+        @if (_server is null)
+        {
+            <MudText Class="mud-text-secondary">Choose a server.</MudText>
+        }
+        else
+        {
+            <MudPaper Class="pa-4" Outlined="true" Elevation="0">
+                <MudText Typo="Typo.h6" Class="mb-2">@_server</MudText>
+                @if (_loading) { <MudProgressLinear Indeterminate="true" Class="mb-2" /> }
+                <LoadError Source="Firewall" Error="@_error" />
+                @if (_fw is not null)
+                {
+                    <MudText Typo="Typo.subtitle2" Class="mt-2">Base ports</MudText>
+                    <div class="d-flex flex-wrap gap-1 mb-3">
+                        @foreach (var p in _fw.BaseTcp) { <MudChip T="string" Size="Size.Small" Icon="@Icons.Material.Filled.Lock">@p/tcp</MudChip> }
+                        @foreach (var p in _fw.BaseUdp) { <MudChip T="string" Size="Size.Small" Icon="@Icons.Material.Filled.Lock">@p/udp</MudChip> }
+                    </div>
+
+                    <MudText Typo="Typo.subtitle2">Extra open ports</MudText>
+                    <div class="d-flex flex-wrap gap-1 mb-3">
+                        @foreach (var p in _tcp) { <MudChip T="string" Color="Color.Warning" Size="Size.Small" OnClose="@(() => _tcp.Remove(p))">@p/tcp</MudChip> }
+                        @foreach (var p in _udp) { <MudChip T="string" Color="Color.Warning" Size="Size.Small" OnClose="@(() => _udp.Remove(p))">@p/udp</MudChip> }
+                        @if (_tcp.Count + _udp.Count == 0) { <MudText Typo="Typo.body2" Class="mud-text-secondary">None.</MudText> }
+                    </div>
+
+                    <div class="d-flex gap-2 align-start">
+                        <MudNumericField T="int?" @bind-Value="_newPort" Label="Port" Variant="Variant.Outlined" Margin="Margin.Dense" Min="1" Max="65535" Style="max-width:140px" />
+                        <MudSelect T="string" @bind-Value="_newProto" Variant="Variant.Outlined" Margin="Margin.Dense" Style="max-width:110px">
+                            <MudSelectItem T="string" Value="@("tcp")">TCP</MudSelectItem>
+                            <MudSelectItem T="string" Value="@("udp")">UDP</MudSelectItem>
+                        </MudSelect>
+                        <MudButton Variant="Variant.Outlined" OnClick="AddPort" Class="mt-1">Add</MudButton>
+                        <MudSpacer />
+                        <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="ApplyAsync" Disabled="@(!Dirty || _loading)" Class="mt-1">Apply</MudButton>
+                    </div>
+
+                    <MudExpansionPanels Elevation="0" Class="mt-4">
+                        <MudExpansionPanel Text="UFW rules on the server">
+                            <pre class="job-log">@_fw.Ufw</pre>
+                        </MudExpansionPanel>
+                    </MudExpansionPanels>
+                }
+            </MudPaper>
+        }
+    </MudItem>
+</MudGrid>
+
+@code {
+    private IReadOnlyList<NodeInfo> _nodes = [];
+    private string? _server, _error;
+    private FirewallInfo? _fw;
+    private List<int> _tcp = [], _udp = [];
+    private int? _newPort;
+    private string _newProto = "tcp";
+    private bool _loading;
+
+    private bool Dirty => _fw is not null && (!_tcp.Order().SequenceEqual(_fw.ExtraTcp.Order()) || !_udp.Order().SequenceEqual(_fw.ExtraUdp.Order()));
+
+    [SupplyParameterFromQuery(Name = "server")] public string? Wanted { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        var (nodes, err) = await TryLoad(() => Agent.GetNodesAsync());
+        _nodes = nodes ?? Array.Empty<NodeInfo>();
+        _error = err;
+        _server = _nodes.FirstOrDefault(n => n.Name == Wanted && n.Managed)?.Name ?? _nodes.FirstOrDefault(n => n.Managed)?.Name;
+        await LoadAsync();
+    }
+
+    private Task SelectAsync(string name)
+    {
+        _server = name;
+        return LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        if (_server is null) return;
+        _loading = true;
+        _fw = null;
+        (_fw, _error) = await TryLoad(() => Agent.GetFirewallAsync(_server));
+        Reset();
+        _loading = false;
+    }
+
+    private void Reset()
+    {
+        _tcp = _fw?.ExtraTcp.ToList() ?? new List<int>();
+        _udp = _fw?.ExtraUdp.ToList() ?? new List<int>();
+    }
+
+    private void AddPort()
+    {
+        if (_newPort is not int p || p < 1 || p > 65535) return;
+        var list = _newProto == "udp" ? _udp : _tcp;
+        if (!list.Contains(p)) list.Add(p);
+        _newPort = null;
+    }
+
+    private async Task ApplyAsync()
+    {
+        var server = _server!;
+        var detail = $"tcp [{string.Join(' ', _tcp)}] udp [{string.Join(' ', _udp)}]";
+        _loading = true;
+        await ChangeAsync("firewall", $"{server}: {detail}", async () => _fw = await Agent.SetFirewallAsync(server, _tcp, _udp), $"Firewall of {server} updated");
+        Reset();
+        _loading = false;
+    }
+}
