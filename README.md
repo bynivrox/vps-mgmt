@@ -258,3 +258,7 @@ Useful queries in Explore (Loki):
 ```
 
 See `SECURITY.md` for the threat review.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
