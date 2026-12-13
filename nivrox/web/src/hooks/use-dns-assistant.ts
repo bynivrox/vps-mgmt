@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { api, type DnsAssistantReport, type DnsRecord, type Section } from "@/lib/api"
@@ -31,3 +32,23 @@ export function useDnsFix() {
 
 export const missingHosts = (report: DnsAssistantReport | null | undefined) =>
   (report?.domains ?? []).filter((d) => d.status === "Missing").map((d) => d.host)
+
+export type DnsFixes = ReturnType<typeof useDnsFixes>
+
+/** Fix one host or all of them, one after another; tracks which host is being fixed. */
+export function useDnsFixes() {
+  const fix = useDnsFix()
+  const [fixingAll, setFixingAll] = useState(false)
+  const fixAll = async (hosts: string[]) => {
+    setFixingAll(true)
+    for (const host of hosts) await fix.mutateAsync(host).catch(() => undefined)
+    setFixingAll(false)
+  }
+  return {
+    fix: (host: string) => fix.mutate(host),
+    fixAll,
+    fixingAll,
+    busy: fix.isPending || fixingAll,
+    isFixing: (host: string) => (fix.isPending && fix.variables === host) || fixingAll,
+  }
+}

@@ -1,4 +1,3 @@
-import { useState } from "react"
 import { Link } from "react-router-dom"
 import { ArrowRight, Boxes, CheckCircle2, Loader2, Network, Sparkles, Wand2 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -6,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { ErrorAlert, ProductIcon, StatusBadge, type Tone } from "@/components/console"
-import { missingHosts, useDnsAssistant, useDnsFix } from "@/hooks/use-dns-assistant"
+import { missingHosts, useDnsAssistant, useDnsFixes, type DnsFixes } from "@/hooks/use-dns-assistant"
 import type { DomainCheck, DomainDnsStatus } from "@/lib/api"
 import { enc } from "@/lib/api"
 
@@ -29,9 +28,7 @@ function summary(dnsConfigured: boolean, missing: number) {
   return `${missing} domains from Dokploy or Pangolin have no DNS record yet.`
 }
 
-const actionable = (d: DomainCheck) => d.status === "Missing" || d.status === "Elsewhere"
-
-function UsedBy({ domain }: { domain: DomainCheck }) {
+export function UsedBy({ domain }: { domain: DomainCheck }) {
   return (
     <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
       {domain.usedBy.map((u) => (
@@ -48,7 +45,26 @@ function UsedBy({ domain }: { domain: DomainCheck }) {
   )
 }
 
-function DomainRow({ domain, fixing, onFix }: { domain: DomainCheck; fixing: boolean; onFix: () => void }) {
+/** Create record for a missing domain, Review for one that points elsewhere; nothing otherwise. */
+export function DomainAction({ domain, fixes }: { domain: DomainCheck; fixes: DnsFixes }) {
+  if (domain.status === "Missing")
+    return (
+      <Button size="sm" onClick={() => fixes.fix(domain.host)} disabled={fixes.busy}>
+        {fixes.isFixing(domain.host) ? <Loader2 className="animate-spin" /> : <Wand2 />} Create record
+      </Button>
+    )
+  if (domain.status === "Elsewhere" && domain.zoneId)
+    return (
+      <Button size="sm" variant="outline" asChild>
+        <Link to={`/dns?zone=${enc(domain.zoneId)}&q=${enc(domain.host)}`}>
+          Review <ArrowRight />
+        </Link>
+      </Button>
+    )
+  return null
+}
+
+function DomainRow({ domain, fixes }: { domain: DomainCheck; fixes: DnsFixes }) {
   const s = status[domain.status]
   return (
     <li className="flex flex-wrap items-center justify-between gap-3 py-2.5">
@@ -69,46 +85,26 @@ function DomainRow({ domain, fixing, onFix }: { domain: DomainCheck; fixing: boo
         </div>
         <UsedBy domain={domain} />
       </div>
-      {domain.status === "Missing" && (
-        <Button size="sm" onClick={onFix} disabled={fixing}>
-          {fixing ? <Loader2 className="animate-spin" /> : <Wand2 />} Create record
-        </Button>
-      )}
-      {domain.status === "Elsewhere" && domain.zoneId && (
-        <Button size="sm" variant="outline" asChild>
-          <Link to={`/dns?zone=${enc(domain.zoneId)}&q=${enc(domain.host)}`}>
-            Review <ArrowRight />
-          </Link>
-        </Button>
-      )}
+      <DomainAction domain={domain} fixes={fixes} />
     </li>
   )
 }
 
 /**
  * Tells you when a domain set up in Dokploy or Pangolin has no DNS record, and creates it in one click.
- * "compact" (Overview) shows only domains that need attention and hides itself when there are none.
  */
-export function DnsAssistant({ compact = false }: { compact?: boolean }) {
+export function DnsAssistant() {
   const q = useDnsAssistant()
-  const fix = useDnsFix()
-  const [fixingAll, setFixingAll] = useState(false)
+  const fixes = useDnsFixes()
   const report = q.data?.data
   const missing = missingHosts(report)
-  const domains = (report?.domains ?? []).filter((d) => !compact || actionable(d))
+  const domains = report?.domains ?? []
 
-  if (compact && (!report?.dnsConfigured || domains.length === 0)) return null
   if (!q.data) return null
   if (!q.data.configured || q.data.error)
     return <ErrorAlert title="DNS assistant unavailable" error={q.data.error ?? "Not configured"} />
 
-  const fixAll = async () => {
-    setFixingAll(true)
-    for (const host of missing) await fix.mutateAsync(host).catch(() => undefined)
-    setFixingAll(false)
-  }
   const target = report?.target
-  const busy = fix.isPending || fixingAll
 
   return (
     <Card className={missing.length > 0 ? "border-primary/40" : undefined}>
@@ -120,8 +116,8 @@ export function DnsAssistant({ compact = false }: { compact?: boolean }) {
         <CardDescription>{summary(!!report?.dnsConfigured, missing.length)}</CardDescription>
         {missing.length > 1 && (
           <CardAction>
-            <Button size="sm" onClick={fixAll} disabled={busy}>
-              {fixingAll ? <Loader2 className="animate-spin" /> : <Wand2 />} Create all ({missing.length})
+            <Button size="sm" onClick={() => fixes.fixAll(missing)} disabled={fixes.busy}>
+              {fixes.fixingAll ? <Loader2 className="animate-spin" /> : <Wand2 />} Create all ({missing.length})
             </Button>
           </CardAction>
         )}
@@ -137,12 +133,7 @@ export function DnsAssistant({ compact = false }: { compact?: boolean }) {
         ) : (
           <ul className="divide-y">
             {domains.map((d) => (
-              <DomainRow
-                key={d.host}
-                domain={d}
-                fixing={busy && (fix.variables === d.host || fixingAll)}
-                onFix={() => fix.mutate(d.host)}
-              />
+              <DomainRow key={d.host} domain={d} fixes={fixes} />
             ))}
           </ul>
         )}

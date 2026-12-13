@@ -13,8 +13,11 @@ function seen(): Set<string> {
   }
 }
 
-/** Raises a toast, once per browser session, for every domain that appears without a DNS record. */
-export function useDnsAlerts() {
+/**
+ * Raises a toast, once per browser session, for every domain that appears without a DNS record.
+ * While the assistant panel is open it shows them already: they are only marked as seen then.
+ */
+export function useDnsAlerts(quiet: boolean) {
   const q = useDnsAssistant()
   const fix = useDnsFix()
   const report = q.data?.data
@@ -26,6 +29,7 @@ export function useDnsAlerts() {
     const fresh = report.domains.filter((d) => d.status === "Missing" && !known.has(d.host))
     for (const d of fresh) {
       known.add(d.host)
+      if (quiet) continue
       const by = d.usedBy.map((u) => `${u.source} · ${u.owner}`).join(", ")
       toast.warning(`${d.host} has no DNS record`, {
         description: `Set up in ${by}. Nobody can reach it until it has one.`,
@@ -34,7 +38,7 @@ export function useDnsAlerts() {
       })
     }
     sessionStorage.setItem(SEEN_KEY, JSON.stringify([...known]))
-  }, [report, mutate])
+  }, [report, mutate, quiet])
 
   return report?.domains.filter((d) => d.status === "Missing").length ?? 0
 }

@@ -5,7 +5,6 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { DnsAssistant } from "@/components/dns-assistant"
 import { Empty, ErrorAlert, PageHeader, SectionView, StatCard, StatusBadge } from "@/components/console"
 import { api, type Overview } from "@/lib/api"
 import { ago, connection, time } from "@/lib/format"
@@ -59,8 +58,6 @@ export function OverviewPage() {
           hint={o && (o.siemAgents.configured ? "active / enrolled in Wazuh" : "Wazuh not connected")}
         />
       </div>
-
-      <DnsAssistant compact />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>

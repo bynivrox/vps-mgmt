@@ -14,6 +14,7 @@ import {
   Plug,
   Server,
   ShieldCheck,
+  Sparkles,
   Sun,
 } from "lucide-react"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -45,6 +46,10 @@ import {
   SidebarRail,
   SidebarTrigger,
 } from "@/components/ui/sidebar"
+import { AssistantPanel } from "@/components/assistant-panel"
+import { useAssistantCount, useAssistantOpen } from "@/hooks/use-assistant"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { useDnsAlerts } from "@/hooks/use-dns-alerts"
 import { useMe } from "@/hooks/use-me"
 
@@ -144,7 +149,9 @@ function UserMenu() {
 }
 
 export function AppLayout() {
-  const missingDns = useDnsAlerts()
+  const [assistantOpen, setAssistantOpen] = useAssistantOpen()
+  const missingDns = useDnsAlerts(assistantOpen)
+  const assistantCount = useAssistantCount()
   return (
     <SidebarProvider>
       <Sidebar collapsible="icon">
@@ -183,6 +190,16 @@ export function AppLayout() {
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="mr-2 data-[orientation=vertical]:h-4" />
           <span className="text-muted-foreground text-sm">Nivrox Cloud Console</span>
+          <Button
+            variant={assistantOpen ? "secondary" : "ghost"}
+            size="sm"
+            className="ml-auto"
+            onClick={() => setAssistantOpen(!assistantOpen)}
+            aria-pressed={assistantOpen}
+          >
+            <Sparkles className="text-primary" /> Assistant
+            {assistantCount > 0 && <Badge className="ml-0.5">{assistantCount}</Badge>}
+          </Button>
         </header>
         <div className="flex flex-1 flex-col gap-6 p-4 md:p-6">
           <Suspense fallback={<Skeleton className="h-64 w-full" />}>
@@ -190,6 +207,7 @@ export function AppLayout() {
           </Suspense>
         </div>
       </SidebarInset>
+      <AssistantPanel open={assistantOpen} onOpenChange={setAssistantOpen} />
     </SidebarProvider>
   )
 }
