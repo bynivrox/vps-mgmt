@@ -10,6 +10,9 @@
 #   mgmt alerts-email --to E --smtp-host H:587 --smtp-user U [--from F]   e-mail alerts
 #   mgmt set-siem --ip <siem wg ip> --password <enroll pw>   connect the Wazuh SIEM VPS
 #   mgmt siem-password          print the Wazuh agent enrollment password
+#   mgmt pangolin-reset [--host H]   back up and wipe Pangolin, optionally on a new host; new setup token
+#   mgmt uninstall [--purge-data]    back up, then remove what the installers added (keeps Docker + Dokploy)
+#   mgmt pangolin-edition ee|ce      switch Pangolin between Enterprise and Community (same data, backup first)
 set -Eeuo pipefail
 
 STATE=/etc/vps-mgmt
@@ -17,6 +20,9 @@ NODES="$STATE/nodes"
 WG_IF=wg-mgmt
 NODE_SCRIPT=/opt/vps-mgmt/node-bootstrap.sh
 
+# shared helpers (valid_host, dns_ip…) from the bootstrap library; mgmt's own die/warn below take precedence
+# shellcheck disable=SC1090
+VPS_MGMT_LIB_ONLY=1 . "$NODE_SCRIPT"
 die()  { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
 [ "$(id -u)" -eq 0 ] || die "run as root"
@@ -171,6 +177,276 @@ cmd_setup_token() {
   docker logs pangolin 2>&1 | grep -iA3 'setup token' | tail -4 || echo "no token in logs (already used, or logs rotated)"
 }
 
+# ------------------------------------------------------------- reset / uninstall helpers
+P=/opt/pangolin
+BACKUPS=/root/vps-mgmt-backups
+
+# confirm_typed WORD — the operator must type WORD exactly; anything else changes nothing
+confirm_typed() {
+  local a
+  { : </dev/tty; } 2>/dev/null || die "this needs a terminal to confirm"
+  read -r -p "Type $1 to continue: " a </dev/tty
+  [ "$a" = "$1" ] || die "not confirmed — nothing was changed"
+}
+
+# backup NAME PATH... — tar.gz in $BACKUPS (root only); prints the archive path
+backup() {
+  local name="$1" f; shift
+  install -d -m 700 "$BACKUPS"
+  f="$BACKUPS/$name-$(date +%Y%m%d-%H%M%S).tar.gz"
+  local existing=(); local x; for x in "$@"; do [ -e "$x" ] && existing+=("$x"); done
+  [ ${#existing[@]} -gt 0 ] || { echo "(nothing to back up)"; return 0; }
+  tar -czPf "$f" "${existing[@]}" || return 1
+  chmod 600 "$f"; echo "$f"
+}
+
+# the guard restarts Pangolin and re-applies the firewall every 2 minutes: pause it while we work
+pause_guard()  { systemctl stop vps-guard.timer 2>/dev/null || true; }
+resume_guard() { systemctl start vps-guard.timer 2>/dev/null || true; }
+
+cmd_pangolin_reset() {
+  local new="" old="$PANGOLIN_HOST" got f x
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --host) new="${2:-}"; shift 2;;
+      *) die "usage: mgmt pangolin-reset [--host new.host.name]";;
+    esac
+  done
+  [ -f "$P/docker-compose.yml" ] || die "Pangolin isn't installed in $P"
+  new="${new,,}"; new="${new:-$old}"
+  valid_host "$new" || die "invalid host name: $new"
+  if [ "$new" != "$old" ]; then
+    for x in "$GRAFANA_HOST" "$DOKPLOY_HOST" "${NCC_HOST:-}"; do [ "$new" != "$x" ] || die "$new is already used by another service"; done
+    got=$(dns_ip "$new")
+    [ "$got" = "$PUBLIC_IP" ] || warn "$new resolves to '${got:-nothing}', not $PUBLIC_IP: its certificate can't be issued until DNS points here"
+  fi
+
+  cat <<EOF
+This resets Pangolin to a fresh install:
+  - deletes every Pangolin user, organisation, site, resource and API key
+  - servers connected through Newt and published resources stop working until you set them up again
+  - keeps the TLS certificates and Pangolin's server keys
+  - dashboard afterwards: https://${new}$([ "$new" != "$old" ] && printf '   (was https://%s)' "$old")
+$P is backed up to $BACKUPS first.
+
+EOF
+  confirm_typed "$old"
+
+  pause_guard; trap resume_guard EXIT
+  echo "==> Stopping Pangolin"
+  (cd "$P" && docker compose down) >/dev/null 2>&1 || true
+  echo "==> Backing up $P"
+  f=$(backup pangolin "$P") || { (cd "$P" && docker compose up -d) >/dev/null 2>&1; die "backup failed — Pangolin was restarted unchanged"; }
+  echo "    $f"
+
+  echo "==> Wiping Pangolin's database"
+  rm -rf "$P/config/db"; install -d -m 750 "$P/config/db"
+
+  if [ "$new" != "$old" ]; then
+    echo "==> Moving the dashboard to $new"
+    local old_re="${old//./\\.}"
+    sed -i "s/${old_re}/${new}/g" "$P/config/config.yml" "$P/config/traefik/dynamic_config.yml"
+    sed -i "s|^PANGOLIN_HOST=.*|PANGOLIN_HOST=${new}|" "$STATE/mgmt.env"
+    if [ -f /opt/nivrox/.env ]; then
+      sed -i "s|^PANGOLIN_HOST=.*|PANGOLIN_HOST='${new}'|" /opt/nivrox/.env
+      (cd /opt/nivrox && docker compose up -d) >/dev/null 2>&1 || warn "couldn't restart the console; run: cd /opt/nivrox && docker compose up -d"
+    fi
+  fi
+
+  echo "==> Starting Pangolin"
+  (cd "$P" && docker compose up -d) >/dev/null
+  resume_guard; trap - EXIT
+
+  echo "==> Waiting for the new setup token"
+  local i token=""
+  for i in $(seq 1 45); do
+    token=$(docker logs pangolin 2>&1 | grep -iA3 'setup token' | tail -4 || true)
+    [ -n "$token" ] && break; sleep 2
+  done
+  cat <<EOF
+
+Pangolin was reset. Finish the setup at:
+  https://${new}/auth/initial-setup
+${token:-  (no token in the logs yet: run 'mgmt setup-token' in a minute)}
+
+Then create the organisation and the resources again, and give every server that used Newt a new site
+(Pangolin → Sites → Add) and its new Newt ID/secret. Backup of the old Pangolin: $f
+EOF
+}
+
+# ufw rules added by the installers, matched by their comments; SSH rules are kept so you can't lock yourself out
+remove_ufw_rules() {
+  command -v ufw >/dev/null || return 0
+  local n
+  for n in $(ufw status numbered 2>/dev/null \
+      | grep -E '# (pangolin|wg-mgmt|vps-firewall)' | sed -E 's/^\[ *([0-9]+)\].*/\1/' | sort -rn || true); do
+    ufw --force delete "$n" >/dev/null
+  done
+}
+
+# DOCKER-USER back to Docker's default (allow), for IPv4 and IPv6
+reset_docker_user() {
+  local t
+  for t in iptables ip6tables; do
+    if $t -n -L DOCKER-USER >/dev/null 2>&1; then
+      $t -F DOCKER-USER && $t -A DOCKER-USER -j RETURN
+    fi
+  done
+}
+
+cmd_uninstall() {
+  local purge=0 f
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --purge-data) purge=1; shift;;
+      *) die "usage: mgmt uninstall [--purge-data]";;
+    esac
+  done
+
+  cat <<EOF
+This removes what the vps-mgmt installers added to this server:
+  - Nivrox Cloud Console and its host agent, Pangolin (with all its users, sites and resources),
+    Prometheus/Loki/Grafana$([ "$purge" = 1 ] && echo ' AND THEIR DATA (--purge-data)')
+  - Grafana Alloy and CrowdSec if the installers installed them (otherwise only their vps-mgmt config)
+  - the wg-mgmt WireGuard network: connected servers lose their management link
+  - the Docker firewall guard and the firewall rules for Pangolin, WireGuard and extra ports
+  - the mgmt CLI, its state and the installer sources
+It keeps: Docker, Dokploy and your apps, SSH (and its hardening), UFW with its SSH rules,
+unattended upgrades and the kernel hardening settings.
+Everything removed is backed up to $BACKUPS first.
+
+EOF
+  confirm_typed uninstall
+  pause_guard
+
+  echo "==> Stopping the stacks"
+  if [ -f /opt/nivrox/docker-compose.yml ]; then (cd /opt/nivrox && docker compose down $([ "$purge" = 1 ] && echo -v)) >/dev/null 2>&1 || true; fi
+  if [ -f "$P/docker-compose.yml" ]; then (cd "$P" && docker compose down) >/dev/null 2>&1 || true; fi
+  if [ -f /opt/observability/docker-compose.yml ]; then (cd /opt/observability && docker compose down $([ "$purge" = 1 ] && echo -v)) >/dev/null 2>&1 || true; fi
+
+  echo "==> Backing up"
+  f=$(backup uninstall "$STATE" "$P" /opt/observability /opt/nivrox/.env /etc/wireguard/${WG_IF}.conf \
+      /etc/alloy /etc/crowdsec/acquis.d /etc/crowdsec/parsers/s02-enrich/vps-mgmt-whitelist.yaml \
+      /etc/fail2ban/jail.d/vps-mgmt.local /etc/fail2ban/fail2ban.d/vps-mgmt.local /etc/vps-mgmt/fw-extra.conf) \
+    || { resume_guard; die "backup failed — nothing was removed (the stacks are stopped: start them with docker compose up -d)"; }
+  echo "    $f"
+
+  echo "==> Console and host agent"
+  systemctl disable --now nivrox-agent >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/nivrox-agent.service
+  rm -rf /opt/nivrox /var/lib/nivrox
+  getent group nivrox >/dev/null && groupdel nivrox 2>/dev/null || true
+
+  echo "==> Pangolin and observability"
+  rm -rf "$P" /opt/observability /etc/logrotate.d/pangolin-traefik
+
+  echo "==> Alloy"
+  if [ -f "$STATE/installed-alloy" ]; then
+    systemctl disable --now alloy >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q alloy >/dev/null 2>&1 || true
+    rm -rf /etc/alloy /etc/apt/sources.list.d/grafana.list /etc/apt/keyrings/grafana.gpg
+  elif [ -f /etc/alloy/config.alloy ]; then
+    warn "Alloy was already installed before vps-mgmt: left in place with the vps-mgmt config (old config is not known)"
+  fi
+
+  echo "==> CrowdSec"
+  rm -f /etc/crowdsec/acquis.d/vps-mgmt-*.yaml /etc/crowdsec/parsers/s02-enrich/vps-mgmt-whitelist.yaml
+  if [ -f "$STATE/installed-crowdsec" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q crowdsec-firewall-bouncer-iptables crowdsec >/dev/null 2>&1 || true
+    rm -f /etc/apt/sources.list.d/crowdsec_crowdsec.list
+  elif command -v cscli >/dev/null; then
+    systemctl reload crowdsec >/dev/null 2>&1 || true
+  fi
+
+  echo "==> fail2ban jails"
+  rm -f /etc/fail2ban/jail.d/vps-mgmt.local /etc/fail2ban/fail2ban.d/vps-mgmt.local
+  systemctl restart fail2ban >/dev/null 2>&1 || true
+
+  echo "==> WireGuard (wg-mgmt)"
+  systemctl disable --now "wg-quick@${WG_IF}" >/dev/null 2>&1 || true
+  rm -f "/etc/wireguard/${WG_IF}.conf"
+
+  echo "==> Firewall"
+  systemctl disable --now vps-guard.timer vps-guard.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/vps-guard.service /etc/systemd/system/vps-guard.timer \
+        /usr/local/sbin/vps-guard /usr/local/sbin/vps-firewall
+  reset_docker_user
+  remove_ufw_rules
+  rm -f /etc/systemd/system/docker.service.d/10-after-wg.conf
+  systemctl daemon-reload
+
+  echo "==> State and sources"
+  rm -rf "$STATE" /opt/vps-mgmt /opt/vps-mgmt-src
+  rm -f /usr/local/sbin/mgmt
+
+  cat <<EOF
+
+vps-mgmt was removed. Backup: $f
+Kept: Docker, Dokploy and your apps, SSH hardening (/etc/ssh/sshd_config.d/10-vps-mgmt.conf),
+UFW with SSH allowed, unattended upgrades, /etc/sysctl.d/90-vps-mgmt.conf.
+$([ "$purge" = 1 ] || echo "Prometheus/Loki/Grafana data volumes were kept: 'docker volume ls' and 'docker volume rm' them if you don't need them.")
+
+Dokploy: Pangolin no longer serves your apps, and Dokploy's own Traefik (dokploy-traefik) was removed at install.
+Ports 80/443 are free again. To use Dokploy on its own: republish its UI with
+  docker service update --publish-add published=3000,target=3000 dokploy
+and recreate its Traefik as described in Dokploy's documentation.
+EOF
+}
+
+cmd_pangolin_edition() {
+  local want="${1:-}" cur img tag new f
+  case "${want,,}" in
+    ee|enterprise) want=ee;; ce|community) want=ce;;
+    *) die "usage: mgmt pangolin-edition ee|ce";;
+  esac
+  [ -f "$P/docker-compose.yml" ] || die "Pangolin isn't installed in $P"
+  img=$(grep -oE 'docker\.io/fosrl/pangolin:[A-Za-z0-9._-]+' "$P/docker-compose.yml" | head -1)
+  [ -n "$img" ] || die "no fosrl/pangolin image line in $P/docker-compose.yml"
+  tag="${img##*:}"
+  case "$tag" in ee-*|*-ee|*-ee-*) cur=ee;; *) cur=ce;; esac
+  [ "$cur" != "$want" ] || { echo "Pangolin already runs the $( [ "$want" = ee ] && echo Enterprise || echo Community ) Edition ($img)"; return 0; }
+
+  # the version without the edition marker (ee-latest → latest, 1.28.3-ee → 1.28.3)
+  tag="${tag#ee-}"; tag="${tag%-ee}"
+  new=$(pangolin_image "$want" "$tag")
+
+  cat <<EOF
+Switch Pangolin to the $( [ "$want" = ee ] && echo Enterprise || echo Community ) Edition:
+  $img  →  $new
+Users, sites and resources stay (same database). $P is backed up to $BACKUPS first.
+EOF
+  if [ "$want" = ee ]; then
+    echo "Enterprise is free for personal use and businesses under \$100K gross revenue; others need a paid key."
+  else
+    echo "Enterprise-only settings stop working, and Pangolin warns that going back to an older or other image can fail."
+  fi
+  echo
+  confirm_typed "$want"
+
+  pause_guard; trap resume_guard EXIT
+  (cd "$P" && docker compose down) >/dev/null 2>&1 || true
+  f=$(backup "pangolin-${cur}" "$P") || { (cd "$P" && docker compose up -d) >/dev/null 2>&1; die "backup failed — Pangolin was restarted unchanged"; }
+  echo "==> Backup: $f"
+  sed -i "s#image: ${img}#image: ${new}#" "$P/docker-compose.yml"
+  if grep -q '^PANGOLIN_EDITION=' "$STATE/mgmt.env"; then
+    sed -i "s|^PANGOLIN_EDITION=.*|PANGOLIN_EDITION=${want}|" "$STATE/mgmt.env"
+  else
+    echo "PANGOLIN_EDITION=${want}" >> "$STATE/mgmt.env"
+  fi
+  echo "==> Pulling $new"
+  if ! (cd "$P" && docker compose pull pangolin); then
+    sed -i "s#image: ${new}#image: ${img}#" "$P/docker-compose.yml"
+    sed -i "s|^PANGOLIN_EDITION=.*|PANGOLIN_EDITION=${cur}|" "$STATE/mgmt.env"
+    (cd "$P" && docker compose up -d) >/dev/null 2>&1
+    die "couldn't pull $new — Pangolin was restarted on $img"
+  fi
+  (cd "$P" && docker compose up -d) >/dev/null
+  resume_guard; trap - EXIT
+  echo "Pangolin now runs $new."
+  [ "$want" = ee ] && echo "Activate a license at https://${PANGOLIN_HOST}/admin/license (free personal key: app.pangolin.net → Licenses)."
+  return 0
+}
+
 cmd_local_dokploy() {
   case "${1:-}" in
     on)
@@ -294,6 +570,9 @@ case "${1:-}" in
   status)          cmd_status;;
   setup-token)     cmd_setup_token;;
   local-dokploy)   shift; cmd_local_dokploy "$@";;
+  pangolin-reset)  shift; cmd_pangolin_reset "$@";;
+  uninstall)       shift; cmd_uninstall "$@";;
+  pangolin-edition) shift; cmd_pangolin_edition "$@";;
   _render-wg)      render_wg;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
 esac

@@ -34,6 +34,21 @@ trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
 
 require_root() { [ "$(id -u)" -eq 0 ] || die "run as root"; }
 
+# host names end up in Pangolin's YAML and in Traefik rules: only plain DNS names get through
+HOST_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+valid_host() { [ "${#1}" -le 253 ] && [[ "$1" =~ $HOST_RE ]]; }
+
+# dns_ip HOST — the first IPv4 address HOST resolves to (empty when it doesn't resolve)
+dns_ip() { getent ahostsv4 "$1" | awk 'NR==1{print $1}' || true; }
+
+# pangolin_image ee|ce TAG — Pangolin's image: Community fosrl/pangolin:TAG, Enterprise ee-latest or TAG-ee
+pangolin_image() {
+  case "$1" in
+    ee) if [ "$2" = latest ]; then echo "docker.io/fosrl/pangolin:ee-latest"; else echo "docker.io/fosrl/pangolin:${2}-ee"; fi ;;
+    *)  echo "docker.io/fosrl/pangolin:${2}" ;;
+  esac
+}
+
 check_os() {
   [ -r /etc/os-release ] || die "cannot detect OS"
   # shellcheck disable=SC1091
@@ -346,6 +361,7 @@ install_alloy() {
       > /etc/apt/sources.list.d/grafana.list
     apt-get update -q
     apt_install alloy
+    mkdir -p "$STATE_DIR" && touch "$STATE_DIR/installed-alloy"
   fi
   usermod -aG systemd-journal,adm alloy
   # NOTE: docker group == root-equivalent. Needed for container logs/metrics.
@@ -533,6 +549,8 @@ install_crowdsec() {
     sh /tmp/crowdsec-repo.sh >/dev/null && rm -f /tmp/crowdsec-repo.sh
     apt_install crowdsec
     apt_install crowdsec-firewall-bouncer-iptables
+    # tells `mgmt uninstall` that this kit installed CrowdSec (and may remove it again)
+    mkdir -p "$STATE_DIR" && touch "$STATE_DIR/installed-crowdsec"
   fi
   mkdir -p /etc/crowdsec/acquis.d /etc/crowdsec/parsers/s02-enrich
   if [ ! -f /var/log/auth.log ]; then

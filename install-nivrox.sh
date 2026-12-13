@@ -33,6 +33,7 @@ require_root
 [ -r "$STATE_DIR/mgmt.env" ] || die "run install.sh first (this is the management VPS installer's add-on)"
 # shellcheck disable=SC1091
 . "$STATE_DIR/mgmt.env"
+NCC_HOST="${NCC_HOST:-nivrox.${BASE_DOMAIN}}"   # older mgmt.env files don't have it
 
 set_env() { # set_env KEY VALUE — single-quoted so compose takes it literally
   local k="$1" v="$2" tmp
@@ -57,8 +58,8 @@ new_admin_password() {
   local pw; pw=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-24)
   set_env CONSOLE_ADMIN_USER "admin"
   set_env CONSOLE_ADMIN_HASH "$(hash_password "$pw")"
-  ( umask 077; printf 'Nivrox Cloud Console — %s\nURL:      https://nivrox.%s (after adding the Pangolin resource)\nUser:     admin\nPassword: %s\n' \
-      "$(date -Is)" "$BASE_DOMAIN" "$pw" > /root/nivrox-credentials.txt )
+  ( umask 077; printf 'Nivrox Cloud Console — %s\nURL:      https://%s (after adding the Pangolin resource)\nUser:     admin\nPassword: %s\n' \
+      "$(date -Is)" "$NCC_HOST" "$pw" > /root/nivrox-credentials.txt )
   CONSOLE_PW="$pw"
 }
 
@@ -186,8 +187,8 @@ cat <<EOF
 ${c_grn}Nivrox Cloud Console (NCC) installed.${c_off}
 
 1. In Pangolin (Local site) add an HTTP resource with authentication ON:
-     nivrox.${BASE_DOMAIN}  →  http://nivrox:8080
-2. Sign in at https://nivrox.${BASE_DOMAIN}
+     ${NCC_HOST}  →  http://nivrox:8080
+2. Sign in at https://${NCC_HOST}
      user: admin   password: ${CONSOLE_PW:-(unchanged — see /root/nivrox-credentials.txt)}
 3. Connect Dokploy, Pangolin, Grafana and Wazuh:
      bash /opt/vps-mgmt/install-nivrox.sh --configure

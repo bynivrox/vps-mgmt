@@ -39,6 +39,31 @@ A  pangolin.example.com  → management VPS IP
 A  *.example.com         → management VPS IP     (grafana., dokploy., your apps)
 ```
 
+**Choosing the host names.** By default the dashboards live at `pangolin.`, `grafana.`, `dokploy.` and `nivrox.` under
+`--domain`. Pick any host instead, at any depth or even on another domain:
+
+```bash
+bash install.sh --domain nivrox.be --email you@nivrox.be \
+  --pangolin-host access.servers.nivrox.be --grafana-host grafana.servers.nivrox.be \
+  --dokploy-host deploy.servers.nivrox.be --ncc-host console.servers.nivrox.be
+```
+
+The installer asks for these host names (Enter keeps the suggestion) and remembers them: a re-run uses the earlier
+answers. To move Pangolin later, use `mgmt pangolin-reset --host …`.
+
+**Pangolin edition.** The installer asks for the Pangolin edition: **Enterprise** (default, `--pangolin-edition ee`) or
+Community (`ce`). Enterprise is the same Pangolin on the `ee` image, with extra features (SSO identity providers, audit
+logs, more roles…) behind a license key. It's free for personal use and for businesses under $100K gross annual revenue
+([license](https://pangolin.net/fcl)); get a key at app.pangolin.net → Licenses and enter it in Pangolin under
+`https://<pangolin host>/admin/license`. Without a key it runs with the Enterprise features locked. Switch an existing
+server with `mgmt pangolin-edition ee` or `mgmt pangolin-edition ce` (same data, backup first).
+
+Each host needs a DNS record pointing to the management VPS. A wildcard only covers one level: `*.nivrox.be` doesn't
+cover `access.servers.nivrox.be`, so add those records explicitly (or a `*.servers.nivrox.be` wildcard).
+`--pangolin-sub access.servers` is a shorthand for `--pangolin-host access.servers.<domain>`. Certificates are issued per
+host by Let's Encrypt, so no wildcard certificate is needed. Choose the hosts at the first install: changing them
+later means editing `/opt/pangolin/config/config.yml` and the Traefik rules by hand.
+
 ## 2. Install the management VPS
 
 Put your SSH key on the VPS first. The installer turns off password login only if it finds a key.
@@ -201,7 +226,22 @@ Docker publishes container ports *around* UFW. `vps-guard` (a systemd service wi
 mgmt status              # health of everything
 mgmt list                # nodes + WireGuard handshake age
 mgmt remove-node web1    # revoke WireGuard access (also remove it in Dokploy/Pangolin)
+mgmt setup-token         # Pangolin's initial setup token again
 ```
+
+**Start Pangolin over.** `mgmt pangolin-reset` wipes Pangolin's users, organisations, sites and resources and gives a new
+setup token, for example after a test or when the first setup went wrong. Add `--host access.servers.example.com` to move
+the dashboard to another host at the same time (point its DNS here first). It keeps the TLS certificates, backs up
+`/opt/pangolin` to `/root/vps-mgmt-backups/` first, and asks you to type the current host name to confirm.
+
+**Uninstall.** `mgmt uninstall` removes what the installers added: the console and its agent, Pangolin, the
+observability stack, Alloy and CrowdSec (only if the installer installed them), the `wg-mgmt` network, the Docker
+firewall guard and the firewall rules for Pangolin and WireGuard, the `mgmt` CLI and its state. It keeps Docker, Dokploy
+and your apps, SSH and its hardening, UFW with its SSH rules, unattended upgrades and the kernel hardening. Everything it
+removes is backed up to `/root/vps-mgmt-backups/` first (that archive contains the console's `.env` with its API keys:
+it's root-only, delete it when you no longer need it). Prometheus/Loki/Grafana data volumes stay unless you add
+`--purge-data`. You type `uninstall` to confirm. Afterwards Dokploy runs on its own without a Traefik: republish its UI
+(the command is printed) and recreate its Traefik as Dokploy's documentation describes.
 
 Pin image versions after the first install. The versions are set with environment variables at the top of `install.sh`: `PANGOLIN_TAG`, `GERBIL_TAG`, `GRAFANA_TAG` and so on. Update deliberately, following Pangolin's release notes. Gerbil and Badger sometimes need to move in lockstep with Pangolin.
 

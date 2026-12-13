@@ -39,19 +39,27 @@ GRAFANA_TAG="${GRAFANA_TAG:-latest}"
 NGINX_TAG="${NGINX_TAG:-stable-alpine}"
 
 # ------------------------------------------------------------------ options ---
-BASE_DOMAIN=""; ACME_EMAIL=""; PANGOLIN_SUB="pangolin"; GRAFANA_SUB="grafana"; DOKPLOY_SUB="dokploy"
-PUBLIC_IP=""; WG_PORT=51830; WG_NET="10.88.0"; ASSUME_YES=0
+BASE_DOMAIN=""; ACME_EMAIL=""; PANGOLIN_SUB=""; GRAFANA_SUB=""; DOKPLOY_SUB=""
+PANGOLIN_HOST=""; GRAFANA_HOST=""; DOKPLOY_HOST=""; NCC_HOST=""; PANGOLIN_EDITION=""
+PUBLIC_IP=""; WG_PORT=""; WG_NET=""; ASSUME_YES=0
 ALERT_EMAIL=""; SMTP_HOST=""; SMTP_USER=""; SMTP_FROM=""; CROWDSEC=1; WITH_CONSOLE=0
 
 usage() {
   cat <<'EOF'
 Usage: bash install.sh --domain example.com --email you@example.com [options]
 
-  --domain D           base domain (DNS: pangolin.D and *.D → this VPS)
+  --domain D           base domain your apps are published under through Pangolin (DNS: *.D → this VPS)
   --email E            Let's Encrypt contact e-mail
-  --pangolin-sub S     Pangolin dashboard subdomain   (default: pangolin)
-  --grafana-sub S      Grafana subdomain              (default: grafana)
-  --dokploy-sub S      Dokploy subdomain              (default: dokploy)
+  --pangolin-host H    Pangolin dashboard host, any depth or domain (default: pangolin.D),
+                       e.g. access.servers.example.com. Hosts you don't pass are asked for.
+  --grafana-host H     Grafana host                   (default: grafana.D)
+  --dokploy-host H     Dokploy host                   (default: dokploy.D)
+  --ncc-host H         Nivrox Cloud Console host      (default: nivrox.D)
+  --pangolin-edition E ee (Enterprise, default) or ce (Community). Enterprise is free for personal use and
+                       businesses under \$100K revenue (license key in Pangolin → Server Admin → License)
+  --pangolin-sub S     shorthand for --pangolin-host S.D; S may contain dots (access.servers)
+  --grafana-sub S      shorthand for --grafana-host S.D
+  --dokploy-sub S      shorthand for --dokploy-host S.D
   --public-ip IP       override auto-detected public IPv4
   --wg-port P          WireGuard port for managed VPSes (default: 51830/udp)
   --wg-net A.B.C       /24 prefix for the private network (default: 10.88.0)
@@ -73,6 +81,11 @@ while [ $# -gt 0 ]; do
     --pangolin-sub) PANGOLIN_SUB="${2:-}"; shift 2;;
     --grafana-sub) GRAFANA_SUB="${2:-}"; shift 2;;
     --dokploy-sub) DOKPLOY_SUB="${2:-}"; shift 2;;
+    --pangolin-host) PANGOLIN_HOST="${2:-}"; shift 2;;
+    --grafana-host) GRAFANA_HOST="${2:-}"; shift 2;;
+    --dokploy-host) DOKPLOY_HOST="${2:-}"; shift 2;;
+    --ncc-host) NCC_HOST="${2:-}"; shift 2;;
+    --pangolin-edition) PANGOLIN_EDITION="${2:-}"; shift 2;;
     --public-ip) PUBLIC_IP="${2:-}"; shift 2;;
     --wg-port) WG_PORT="${2:-}"; shift 2;;
     --wg-net) WG_NET="${2:-}"; shift 2;;
@@ -104,16 +117,84 @@ ask() { # ask VAR "prompt"
 
 # ---------------------------------------------------------------- preflight ---
 require_root; check_os
+# a re-run on an installed server keeps the earlier answers as defaults, so the generated configs stay consistent
+# (Pangolin's own config.yml is only written on the first install)
+prev() { [ -r "$STATE_DIR/mgmt.env" ] && awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$STATE_DIR/mgmt.env" || true; }
+if [ -r "$STATE_DIR/mgmt.env" ]; then
+  log "Existing install found: earlier settings are the defaults"
+  BASE_DOMAIN="${BASE_DOMAIN:-$(prev BASE_DOMAIN)}"
+  PANGOLIN_HOST="${PANGOLIN_HOST:-$(prev PANGOLIN_HOST)}"; GRAFANA_HOST="${GRAFANA_HOST:-$(prev GRAFANA_HOST)}"
+  DOKPLOY_HOST="${DOKPLOY_HOST:-$(prev DOKPLOY_HOST)}"; NCC_HOST="${NCC_HOST:-$(prev NCC_HOST)}"
+  PANGOLIN_EDITION="${PANGOLIN_EDITION:-$(prev PANGOLIN_EDITION)}"
+  WG_PORT="${WG_PORT:-$(prev WG_PORT)}"; WG_NET="${WG_NET:-$(prev WG_NET)}"
+fi
+WG_PORT="${WG_PORT:-51830}"; WG_NET="${WG_NET:-10.88.0}"
 ask BASE_DOMAIN "domain (e.g. example.com)"
 ask ACME_EMAIL "email for Let's Encrypt"
-[[ "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || die "invalid domain"
+BASE_DOMAIN="${BASE_DOMAIN,,}"
+valid_host "$BASE_DOMAIN" || die "invalid domain: $BASE_DOMAIN"
 [[ "$ACME_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "invalid email"
 [[ "$WG_PORT" =~ ^[0-9]+$ ]] && [ "$WG_PORT" -ne 51820 ] && [ "$WG_PORT" -ne 21820 ] || die "wg port must be numeric and not 51820/21820 (Pangolin uses those)"
 [[ "$WG_NET" =~ ^([0-9]{1,3}\.){2}[0-9]{1,3}$ ]] || die "--wg-net must look like 10.88.0"
 
-PANGOLIN_HOST="${PANGOLIN_SUB}.${BASE_DOMAIN}"
-GRAFANA_HOST="${GRAFANA_SUB}.${BASE_DOMAIN}"
-DOKPLOY_HOST="${DOKPLOY_SUB}.${BASE_DOMAIN}"
+# ask_host VAR "label" default — a host given as an option is only checked; otherwise ask, with the
+# default pre-filled (Enter keeps it). With --yes or without a terminal the default is used.
+ask_host() {
+  local __v="$1" __a="${!1}"
+  if [ -n "$__a" ]; then
+    __a="${__a,,}"; valid_host "$__a" || die "invalid host name for $2: $__a"
+  elif [ "$ASSUME_YES" = 1 ] || ! { : </dev/tty; } 2>/dev/null; then
+    __a="$3"
+  else
+    while :; do
+      read -r -p "  $2 [$3]: " __a </dev/tty
+      __a="${__a:-$3}"; __a="${__a,,}"
+      valid_host "$__a" && break
+      echo "  '$__a' isn't a valid host name, e.g. access.servers.${BASE_DOMAIN}" >/dev/tty
+    done
+  fi
+  printf -v "$__v" '%s' "$__a"
+}
+# the --*-sub shorthands are the same as giving the full host
+[ -z "$PANGOLIN_SUB" ] || PANGOLIN_HOST="${PANGOLIN_HOST:-${PANGOLIN_SUB}.${BASE_DOMAIN}}"
+[ -z "$GRAFANA_SUB" ] || GRAFANA_HOST="${GRAFANA_HOST:-${GRAFANA_SUB}.${BASE_DOMAIN}}"
+[ -z "$DOKPLOY_SUB" ] || DOKPLOY_HOST="${DOKPLOY_HOST:-${DOKPLOY_SUB}.${BASE_DOMAIN}}"
+if [ "$ASSUME_YES" != 1 ] && { : </dev/tty; } 2>/dev/null \
+   && { [ -z "$PANGOLIN_HOST" ] || [ -z "$GRAFANA_HOST" ] || [ -z "$DOKPLOY_HOST" ]; }; then
+  echo "Host names (Enter keeps the suggestion; any depth works, e.g. access.servers.${BASE_DOMAIN}):" >/dev/tty
+fi
+ask_host PANGOLIN_HOST "Pangolin dashboard" "pangolin.${BASE_DOMAIN}"
+if [ -n "$(prev PANGOLIN_HOST)" ] && [ "$(prev PANGOLIN_HOST)" != "$PANGOLIN_HOST" ]; then
+  die "Pangolin already runs on $(prev PANGOLIN_HOST); the installer can't move it. Use: mgmt pangolin-reset --host $PANGOLIN_HOST"
+fi
+ask_host GRAFANA_HOST "Grafana" "grafana.${BASE_DOMAIN}"
+ask_host DOKPLOY_HOST "Dokploy" "dokploy.${BASE_DOMAIN}"
+if [ "$WITH_CONSOLE" = 1 ]; then
+  ask_host NCC_HOST "Nivrox Cloud Console" "nivrox.${BASE_DOMAIN}"
+else
+  NCC_HOST="${NCC_HOST:-nivrox.${BASE_DOMAIN}}"; NCC_HOST="${NCC_HOST,,}"
+  valid_host "$NCC_HOST" || die "invalid host name for the console: $NCC_HOST"
+fi
+[ "$(printf '%s\n' "$PANGOLIN_HOST" "$GRAFANA_HOST" "$DOKPLOY_HOST" "$NCC_HOST" | sort -u | wc -l)" -eq 4 ] \
+  || die "Pangolin, Grafana, Dokploy and the console each need their own host name"
+
+# Pangolin Enterprise Edition is the same Pangolin on another image; without a license key it runs with the
+# Enterprise features locked. Free for personal use and businesses under $100K gross revenue (pangolin.net/fcl).
+if [ -z "$PANGOLIN_EDITION" ]; then
+  if [ "$ASSUME_YES" != 1 ] && { : </dev/tty; } 2>/dev/null; then
+    read -r -p "  Pangolin edition: ee = Enterprise (license key, free under \$100K revenue), ce = Community [ee]: " \
+      PANGOLIN_EDITION </dev/tty || true
+  fi
+  PANGOLIN_EDITION="${PANGOLIN_EDITION:-ee}"
+fi
+PANGOLIN_EDITION="${PANGOLIN_EDITION,,}"
+case "$PANGOLIN_EDITION" in
+  ee|enterprise) PANGOLIN_EDITION=ee ;;
+  ce|community) PANGOLIN_EDITION=ce ;;
+  *) die "--pangolin-edition must be ee or ce" ;;
+esac
+[[ "$PANGOLIN_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad PANGOLIN_TAG"
+PANGOLIN_IMAGE=$(pangolin_image "$PANGOLIN_EDITION" "$PANGOLIN_TAG")
 WG_SERVER_IP="${WG_NET}.1"
 WG_NET_CIDR="${WG_NET}.0/24"
 
@@ -130,7 +211,7 @@ ok "Public IP: $PUBLIC_IP"
 
 check_dns() {
   local host="$1" got
-  got=$(getent ahostsv4 "$host" | awk 'NR==1{print $1}' || true)
+  got=$(dns_ip "$host")
   if [ "$got" = "$PUBLIC_IP" ]; then ok "DNS $host → $got"; return; fi
   warn "$host resolves to '${got:-nothing}', expected $PUBLIC_IP. Let's Encrypt will fail until this is fixed."
   confirm "Continue anyway?" || die "fix DNS and re-run"
@@ -164,6 +245,8 @@ install -d -m 700 "$STATE_DIR" "$STATE_DIR/nodes"
   printf 'PANGOLIN_HOST=%q\n' "$PANGOLIN_HOST"
   printf 'GRAFANA_HOST=%q\n' "$GRAFANA_HOST"
   printf 'DOKPLOY_HOST=%q\n' "$DOKPLOY_HOST"
+  printf 'NCC_HOST=%q\n' "$NCC_HOST"
+  printf 'PANGOLIN_EDITION=%q\n' "$PANGOLIN_EDITION"
   printf 'PUBLIC_IP=%q\n' "$PUBLIC_IP"
   printf 'WG_PORT=%q\n' "$WG_PORT"
   printf 'WG_NET=%q\n' "$WG_NET"
@@ -211,6 +294,7 @@ install_guard "80 443" "51820 21820" no "$WG_SERVER_IP"
 
 # --------------------------------------------------------------- dokploy ---
 if [ "$EXISTING_DOKPLOY" = 0 ]; then
+  mkdir -p "$STATE_DIR" && touch "$STATE_DIR/installed-dokploy"
   log "Installing Dokploy (official installer)"
   curl -fsSL https://dokploy.com/install.sh -o /tmp/dokploy-install.sh
   ADVERTISE_ADDR="$PUBLIC_IP" sh /tmp/dokploy-install.sh
@@ -246,7 +330,7 @@ cat > "$P/docker-compose.yml" <<EOF
 name: pangolin
 services:
   pangolin:
-    image: docker.io/fosrl/pangolin:${PANGOLIN_TAG}
+    image: ${PANGOLIN_IMAGE}
     container_name: pangolin
     restart: unless-stopped
     volumes:
@@ -1456,7 +1540,7 @@ GRAFANA_PW=$(grep -oP '(?<=GRAFANA_ADMIN_PASSWORD=).*' "$O/.env")
 CRED=/root/vps-mgmt-credentials.txt
 cat > "$CRED" <<EOF
 vps-mgmt credentials — $(date -Is)
-Pangolin:      https://${PANGOLIN_HOST}/auth/initial-setup
+Pangolin:      https://${PANGOLIN_HOST}/auth/initial-setup   (edition: ${PANGOLIN_EDITION})
 Setup token:   ${SETUP_TOKEN:-run 'mgmt setup-token'}
 Grafana:       https://${GRAFANA_HOST}   user: admin   password: ${GRAFANA_PW}
 EOF
@@ -1468,6 +1552,9 @@ ${c_grn}Management VPS is ready.${c_off}  (credentials in ${CRED}, log in /var/l
 
 1. Pangolin — create the admin account NOW (the setup page is open until you do):
      https://${PANGOLIN_HOST}/auth/initial-setup      token: ${SETUP_TOKEN:-see 'mgmt setup-token'}
+$([ "$PANGOLIN_EDITION" = ee ] && printf '%s\n' \
+"   Enterprise Edition: activate a license at https://${PANGOLIN_HOST}/admin/license (free personal key:" \
+"   app.pangolin.net → Licenses → Get License Key). Without one the Enterprise features stay locked.")
    Turn on 2FA for the admin user.
 
 2. In Pangolin create a site of type "Local", then two HTTP resources on it, both with
