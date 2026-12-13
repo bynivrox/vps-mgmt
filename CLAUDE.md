@@ -28,7 +28,6 @@ The owner is a C# developer. Prefer C# for backend code.
 | `nivrox/agent/nivrox-agent.py` | host agent: unix socket `/var/lib/nivrox/sock/agent.sock`, bearer token, allow-listed actions (nodes, provision over SSH, firewall per server via `vps-firewall`, CrowdSec bans) |
 | `nivrox/src/Nivrox` | NCC backend: ASP.NET Core 10 JSON API (`Api/`), login page, serves the SPA from `wwwroot` |
 | `nivrox/web` | NCC front end: Vite + React + TypeScript, shadcn/ui (zinc, radix-nova), TanStack Query, lucide-react |
-| `nivrox/legacy-blazor` | the old Blazor/MudBlazor pages, kept for reference only; delete once the React pages are confirmed |
 | `nivrox/Dockerfile`, `nivrox/docker-compose.yml` | container `nivrox` on networks pangolin, observability_obs, dokploy-network |
 | `README.md`, `SECURITY.md` | operator docs and threat review (22 rows) |
 
