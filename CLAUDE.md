@@ -24,7 +24,7 @@ The owner is a C# developer. Prefer C# for backend code.
 | `mgmt` | CLI on the management VPS: `add-node`, `list`, `remove-node`, `set-dokploy-key`, `set-siem`, `alerts-email`, `status` |
 | `install-siem.sh` | Wazuh all-in-one on a joined node |
 | `install-nivrox.sh` | installs NCC + its host agent; `--configure` stores API keys in `/opt/nivrox/.env` |
-| `get.sh` | `curl … \| sudo bash -s -- …` installer from GitHub (set `REPO=`) |
+| `get.sh` | `curl … \| sudo bash -s -- …` installer from the public repo `bynivrox/vps-mgmt` (`NIVROX_REPO` for a fork) |
 | `nivrox/agent/nivrox-agent.py` | host agent: unix socket `/var/lib/nivrox/sock/agent.sock`, bearer token, allow-listed actions (nodes, provision over SSH, firewall per server via `vps-firewall`, CrowdSec bans) |
 | `nivrox/src/Nivrox` | NCC backend: ASP.NET Core 10 JSON API (`Api/`), login page, serves the SPA from `wwwroot` |
 | `nivrox/web` | NCC front end: Vite + React + TypeScript, shadcn/ui (zinc, radix-nova), TanStack Query, lucide-react |

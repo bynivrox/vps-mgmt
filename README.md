@@ -19,16 +19,16 @@ Supported OS: Debian 12/13, Ubuntu 22.04/24.04 (amd64/arm64). The management VPS
 
 ## 0. Install straight from GitHub
 
-Push this folder to a GitHub repository, then set `REPO=` in `get.sh` to its `owner/repo` (or pass `NIVROX_REPO`). After that, on a fresh VPS:
+On a fresh VPS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/get.sh | sudo bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/bynivrox/vps-mgmt/main/get.sh | sudo bash -s -- \
   --domain example.com --email you@example.com --with-ncc
 ```
 
 - **Pin a version:** `NIVROX_REF=v1.0.0` installs that tag instead of `main`. Pin a tag so every server gets the same code.
-- **Private repository:** pass `GITHUB_TOKEN` (a fine-grained token with read access to that repo). Use `sudo -E` so the variable is passed through.
 - **Another script:** `NIVROX_SCRIPT=install-siem.sh` runs that script from the repository instead, e.g. on the SIEM VPS.
+- **A fork:** `NIVROX_REPO=owner/repo` downloads from another repository.
 
 Prompts still work through the pipe, because they read from the terminal. The source is kept in `/opt/vps-mgmt-src/<ref>`.
 
