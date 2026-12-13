@@ -71,6 +71,17 @@ public sealed class AgentClient
 
     private HttpClient Client => _factory.CreateClient(HttpClientName);
 
+    /// <summary>
+    /// JSON body with a Content-Length. The agent (Python http.server) can't read chunked bodies, which is what
+    /// PostAsJsonAsync sends.
+    /// </summary>
+    private static ByteArrayContent Body<T>(T value)
+    {
+        var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(value, Json));
+        content.Headers.ContentType = new("application/json");
+        return content;
+    }
+
     private static async Task<T> Read<T>(HttpResponseMessage res, CancellationToken ct)
     {
         if (!res.IsSuccessStatusCode)
@@ -86,7 +97,7 @@ public sealed class AgentClient
         await Read<List<NodeInfo>>(await Client.GetAsync("nodes", ct), ct);
 
     public async Task<JobInfo> ProvisionAsync(ProvisionRequest req, CancellationToken ct = default) =>
-        await Read<JobInfo>(await Client.PostAsJsonAsync("nodes/provision", req, Json, ct), ct);
+        await Read<JobInfo>(await Client.PostAsync("nodes/provision", Body(req), ct), ct);
 
     public async Task<JobInfo> GetJobAsync(string id, CancellationToken ct = default) =>
         await Read<JobInfo>(await Client.GetAsync($"jobs/{Uri.EscapeDataString(id)}", ct), ct);
@@ -98,8 +109,8 @@ public sealed class AgentClient
         await Read<FirewallInfo>(await Client.GetAsync($"firewall/{Uri.EscapeDataString(server)}", ct), ct);
 
     public async Task<FirewallInfo> SetFirewallAsync(string server, IEnumerable<int> tcp, IEnumerable<int> udp, CancellationToken ct = default) =>
-        await Read<FirewallInfo>(await Client.PutAsJsonAsync($"firewall/{Uri.EscapeDataString(server)}",
-            new { tcp = string.Join(' ', tcp), udp = string.Join(' ', udp) }, Json, ct), ct);
+        await Read<FirewallInfo>(await Client.PutAsync($"firewall/{Uri.EscapeDataString(server)}",
+            Body(new { tcp = string.Join(' ', tcp), udp = string.Join(' ', udp) }), ct), ct);
 
     public async Task<string> GetProvisioningKeyAsync(CancellationToken ct = default) =>
         (await Read<Dictionary<string, string>>(await Client.GetAsync("provisioning-key", ct), ct))["publicKey"];
@@ -111,7 +122,7 @@ public sealed class AgentClient
         await Read<List<BanDecision>>(await Client.GetAsync("crowdsec/decisions", ct), ct);
 
     internal async Task BanAsync(string ip, string duration, string reason, CancellationToken ct) =>
-        await Read<JsonElement>(await Client.PostAsJsonAsync("crowdsec/decisions", new { ip, duration, reason }, Json, ct), ct);
+        await Read<JsonElement>(await Client.PostAsync("crowdsec/decisions", Body(new { ip, duration, reason }), ct), ct);
 
     internal async Task UnbanAsync(string ip, CancellationToken ct) =>
         await Read<JsonElement>(await Client.DeleteAsync($"crowdsec/decisions?ip={Uri.EscapeDataString(ip)}", ct), ct);
