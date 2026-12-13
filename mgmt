@@ -65,8 +65,11 @@ render_wg() {
 }
 
 next_ip() {
-  local i used
-  used=$(cat "$NODES"/*.conf 2>/dev/null | awk -F= '$1=="IP"{print $2}')
+  local i used="" f
+  for f in "$NODES"/*.conf; do
+    [ -e "$f" ] || continue
+    used+="$(node_field "$f" IP)"$'\n'
+  done
   for i in $(seq 2 254); do
     grep -qx "${WG_NET}.$i" <<< "$used" || { echo "${WG_NET}.$i"; return; }
   done
