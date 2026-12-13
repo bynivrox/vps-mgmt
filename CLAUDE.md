@@ -21,7 +21,7 @@ The owner is a C# developer. Prefer C# for backend code.
 |---|---|
 | `install.sh` | management VPS installer (Pangolin, Dokploy adopt/install, UFW, Docker guard, WireGuard, Prometheus/Loki/Grafana + alert rules, Alloy, CrowdSec; `--with-ncc` installs NCC) |
 | `node-bootstrap.sh` | joins a VPS; also the **shared bash library** (sourced by the other installers with `VPS_MGMT_LIB_ONLY=1`) |
-| `mgmt` | CLI on the management VPS: `add-node`, `list`, `remove-node`, `set-dokploy-key`, `set-siem`, `alerts-email`, `status`, `setup-token`, `pangolin-reset [--host]`, `pangolin-edition ee|ce`, `uninstall [--purge-data]` (both back up to `/root/vps-mgmt-backups` and need a typed confirmation; `installed-*` markers in `/etc/vps-mgmt` say what the kit installed itself) |
+| `mgmt` | CLI on the management VPS: `add-node`, `list`, `remove-node`, `set-dokploy-key`, `set-siem`, `alerts-email`, `status`, `setup-token`, `pangolin-reset [--host]`, `pangolin-edition ee|ce`, `update [--ref] [--no-images]`, `uninstall [--purge-data]` (both back up to `/root/vps-mgmt-backups` and need a typed confirmation; `installed-*` markers in `/etc/vps-mgmt` say what the kit installed itself) |
 | `install-siem.sh` | Wazuh all-in-one on a joined node |
 | `install-nivrox.sh` | installs NCC + its host agent; `--configure` stores API keys in `/opt/nivrox/.env` |
 | `get.sh` | `curl … \| sudo bash -s -- …` installer from the public repo `bynivrox/vps-mgmt` (`NIVROX_REPO` for a fork) |
@@ -79,7 +79,9 @@ The owner is a C# developer. Prefer C# for backend code.
   already runs Dokploy: `install.sh` adopts it and **removes dokploy-traefik**, so apps hosted on that VPS need
   Pangolin resources afterwards. A `--check` (dry-run) mode for `install.sh` was offered and not built yet. `install.sh` asks for every host name
   (Pangolin, Grafana, Dokploy, console) and the Pangolin edition (Enterprise `ee` default, or `ce`), or takes
-  `--pangolin-host` etc.; a re-run reuses the answers saved in `/etc/vps-mgmt/mgmt.env`.
+  `--pangolin-host` etc.; a re-run reuses the answers saved in `/etc/vps-mgmt/mgmt.env` (also ACME e-mail, CrowdSec, console,
+  SSH hardening), which is what lets `mgmt update` re-run it with `--yes`. `mgmt update` re-runs itself from a temp copy
+  because the installer replaces the mgmt script.
 - Open ideas: a Hetzner Cloud `IServerProvider`; a web setup wizard instead of the CLI install.
 
 ## Conventions

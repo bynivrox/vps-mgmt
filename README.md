@@ -229,6 +229,14 @@ mgmt remove-node web1    # revoke WireGuard access (also remove it in Dokploy/Pa
 mgmt setup-token         # Pangolin's initial setup token again
 ```
 
+**Update.** `mgmt update` brings a running management VPS up to date. It backs up `/etc/vps-mgmt`, `/opt/pangolin`
+(Pangolin stopped for a moment, so its database copy is consistent) and the stack settings to `/root/vps-mgmt-backups/`,
+downloads the latest kit, re-runs the installer with the settings saved at install (host names, Pangolin edition,
+CrowdSec, console…), then pulls new images for Pangolin and the observability stack and restarts them. Options:
+`--ref v1.2.0` installs a tag or branch instead of `main`, `--no-images` keeps the current container images, `-y`
+skips the question. Pangolin recommends pinning `PANGOLIN_TAG`/`GERBIL_TAG` and reading its release notes before
+pulling new images. OS security updates already install automatically.
+
 **Start Pangolin over.** `mgmt pangolin-reset` wipes Pangolin's users, organisations, sites and resources and gives a new
 setup token, for example after a test or when the first setup went wrong. Add `--host access.servers.example.com` to move
 the dashboard to another host at the same time (point its DNS here first). It keeps the TLS certificates, backs up

@@ -42,7 +42,7 @@ NGINX_TAG="${NGINX_TAG:-stable-alpine}"
 BASE_DOMAIN=""; ACME_EMAIL=""; PANGOLIN_SUB=""; GRAFANA_SUB=""; DOKPLOY_SUB=""
 PANGOLIN_HOST=""; GRAFANA_HOST=""; DOKPLOY_HOST=""; NCC_HOST=""; PANGOLIN_EDITION=""
 PUBLIC_IP=""; WG_PORT=""; WG_NET=""; ASSUME_YES=0
-ALERT_EMAIL=""; SMTP_HOST=""; SMTP_USER=""; SMTP_FROM=""; CROWDSEC=1; WITH_CONSOLE=0
+ALERT_EMAIL=""; SMTP_HOST=""; SMTP_USER=""; SMTP_FROM=""; CROWDSEC=""; WITH_CONSOLE=""; SKIP_SSH_HARDENING=""
 
 usage() {
   cat <<'EOF'
@@ -65,6 +65,7 @@ Usage: bash install.sh --domain example.com --email you@example.com [options]
   --wg-net A.B.C       /24 prefix for the private network (default: 10.88.0)
   --skip-ssh-hardening leave sshd untouched
   --no-crowdsec        don't install CrowdSec (edge + SSH auto-bans, community blocklist)
+  --crowdsec           install CrowdSec after all (a re-run otherwise keeps the earlier choice)
   --with-ncc           also install the Nivrox Cloud Console (NCC): web UI to add servers, firewall, bans…
   --alert-email E      send high-risk alerts to E (needs the --smtp-* options)
   --smtp-host H:P      SMTP server, e.g. smtp.office365.com:587 (password: SMTP_PASSWORD env or prompt)
@@ -91,6 +92,7 @@ while [ $# -gt 0 ]; do
     --wg-net) WG_NET="${2:-}"; shift 2;;
     --skip-ssh-hardening) SKIP_SSH_HARDENING=1; shift;;
     --no-crowdsec) CROWDSEC=0; shift;;
+    --crowdsec) CROWDSEC=1; shift;;
     --with-ncc|--with-console) WITH_CONSOLE=1; shift;;
     --alert-email) ALERT_EMAIL="${2:-}"; shift 2;;
     --smtp-host) SMTP_HOST="${2:-}"; shift 2;;
@@ -122,13 +124,16 @@ require_root; check_os
 prev() { [ -r "$STATE_DIR/mgmt.env" ] && awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$STATE_DIR/mgmt.env" || true; }
 if [ -r "$STATE_DIR/mgmt.env" ]; then
   log "Existing install found: earlier settings are the defaults"
-  BASE_DOMAIN="${BASE_DOMAIN:-$(prev BASE_DOMAIN)}"
+  BASE_DOMAIN="${BASE_DOMAIN:-$(prev BASE_DOMAIN)}"; ACME_EMAIL="${ACME_EMAIL:-$(prev ACME_EMAIL)}"
+  CROWDSEC="${CROWDSEC:-$(prev CROWDSEC)}"; WITH_CONSOLE="${WITH_CONSOLE:-$(prev WITH_CONSOLE)}"
+  SKIP_SSH_HARDENING="${SKIP_SSH_HARDENING:-$(prev SKIP_SSH_HARDENING)}"
   PANGOLIN_HOST="${PANGOLIN_HOST:-$(prev PANGOLIN_HOST)}"; GRAFANA_HOST="${GRAFANA_HOST:-$(prev GRAFANA_HOST)}"
   DOKPLOY_HOST="${DOKPLOY_HOST:-$(prev DOKPLOY_HOST)}"; NCC_HOST="${NCC_HOST:-$(prev NCC_HOST)}"
   PANGOLIN_EDITION="${PANGOLIN_EDITION:-$(prev PANGOLIN_EDITION)}"
   WG_PORT="${WG_PORT:-$(prev WG_PORT)}"; WG_NET="${WG_NET:-$(prev WG_NET)}"
 fi
 WG_PORT="${WG_PORT:-51830}"; WG_NET="${WG_NET:-10.88.0}"
+CROWDSEC="${CROWDSEC:-1}"; WITH_CONSOLE="${WITH_CONSOLE:-0}"; SKIP_SSH_HARDENING="${SKIP_SSH_HARDENING:-0}"
 ask BASE_DOMAIN "domain (e.g. example.com)"
 ask ACME_EMAIL "email for Let's Encrypt"
 BASE_DOMAIN="${BASE_DOMAIN,,}"
@@ -242,6 +247,10 @@ log "Setting up WireGuard management network ${WG_NET_CIDR} on UDP ${WG_PORT}"
 install -d -m 700 "$STATE_DIR" "$STATE_DIR/nodes"
 {
   printf 'BASE_DOMAIN=%q\n' "$BASE_DOMAIN"
+  printf 'ACME_EMAIL=%q\n' "$ACME_EMAIL"
+  printf 'CROWDSEC=%q\n' "$CROWDSEC"
+  printf 'WITH_CONSOLE=%q\n' "$WITH_CONSOLE"
+  printf 'SKIP_SSH_HARDENING=%q\n' "$SKIP_SSH_HARDENING"
   printf 'PANGOLIN_HOST=%q\n' "$PANGOLIN_HOST"
   printf 'GRAFANA_HOST=%q\n' "$GRAFANA_HOST"
   printf 'DOKPLOY_HOST=%q\n' "$DOKPLOY_HOST"

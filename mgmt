@@ -13,6 +13,8 @@
 #   mgmt pangolin-reset [--host H]   back up and wipe Pangolin, optionally on a new host; new setup token
 #   mgmt uninstall [--purge-data]    back up, then remove what the installers added (keeps Docker + Dokploy)
 #   mgmt pangolin-edition ee|ce      switch Pangolin between Enterprise and Community (same data, backup first)
+#   mgmt update [--ref R] [--no-images] [-y]   back up, re-run the latest installer with the saved settings,
+#                                    pull new container images
 set -Eeuo pipefail
 
 STATE=/etc/vps-mgmt
@@ -447,6 +449,71 @@ EOF
   return 0
 }
 
+cmd_update() {
+  local ref="main" images=1 yes=0 repo="${NIVROX_REPO:-bynivrox/vps-mgmt}" f copy a d
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ref) ref="${2:-}"; shift 2;;
+      --no-images) images=0; shift;;
+      -y|--yes) yes=1; shift;;
+      *) die "usage: mgmt update [--ref branch|tag] [--no-images] [-y]";;
+    esac
+  done
+  [[ "$ref" =~ ^[A-Za-z0-9_./-]+$ ]] || die "bad --ref"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "bad NIVROX_REPO"
+  [ -n "${ACME_EMAIL:-}" ] || die "$STATE/mgmt.env has no ACME_EMAIL (installed with an older version): run the install one-liner once by hand"
+
+  # the installer replaces this very script, and bash reads scripts while running them: continue from a copy
+  if [ -z "${MGMT_UPDATE_COPY:-}" ]; then
+    copy=$(mktemp /tmp/mgmt-update.XXXXXX)
+    cp "$(readlink -f "$0")" "$copy"
+    MGMT_UPDATE_COPY="$copy" exec bash "$copy" update --ref "$ref" $([ "$images" = 0 ] && echo --no-images) \
+      $([ "$yes" = 1 ] && echo --yes)
+  fi
+  # globals, not locals: the EXIT trap runs after this function has returned
+  UPDATE_TMP=$(mktemp -d)
+  trap 'rm -rf "${UPDATE_TMP:-}" "${MGMT_UPDATE_COPY:-}"; resume_guard' EXIT
+
+  cat <<EOF
+Update this management VPS from github.com/${repo} (${ref}):
+  1. back up the settings and $P to $BACKUPS
+  2. download the kit and re-run install.sh with the saved settings
+     (hosts, Pangolin ${PANGOLIN_EDITION:-ce} edition, CrowdSec, console…)
+  3. $([ "$images" = 1 ] && echo "pull new container images for Pangolin and the observability stack, and restart them" || echo "keep the current container images (--no-images)")
+Pangolin, Grafana and the console restart briefly.
+EOF
+  if [ "$yes" != 1 ]; then
+    { : </dev/tty; } 2>/dev/null || die "no terminal to confirm on: add --yes"
+    read -r -p "Continue? [y/N] " a </dev/tty
+    [[ "$a" =~ ^[Yy] ]] || die "nothing was changed"
+  fi
+
+  pause_guard
+  # Pangolin's advice: back up its data before any update (stopped, so the database copy is consistent)
+  (cd "$P" && docker compose stop pangolin) >/dev/null 2>&1 || true
+  f=$(backup update "$STATE" "$P" /opt/observability/docker-compose.yml /opt/observability/.env /opt/nivrox/.env) \
+    || { (cd "$P" && docker compose up -d) >/dev/null 2>&1; die "backup failed — nothing was changed"; }
+  echo "==> Backup: $f"
+  resume_guard
+
+  echo "==> Downloading the installer from ${repo}@${ref}"
+  curl -fsSL "https://raw.githubusercontent.com/${repo}/${ref}/get.sh" -o "$UPDATE_TMP/get.sh" \
+    || { (cd "$P" && docker compose up -d) >/dev/null 2>&1; die "couldn't download get.sh from ${repo}@${ref}"; }
+  NIVROX_REPO="$repo" NIVROX_REF="$ref" bash "$UPDATE_TMP/get.sh" --yes \
+    || die "the installer failed: see /var/log/vps-mgmt-install.log (backup: $f)"
+
+  if [ "$images" = 1 ]; then
+    for d in "$P" /opt/observability; do
+      [ -f "$d/docker-compose.yml" ] || continue
+      echo "==> Pulling new images in $d"
+      (cd "$d" && docker compose pull -q && docker compose up -d) || warn "couldn't update the images in $d"
+    done
+  fi
+
+  echo; echo "==> Update finished (backup: $f)"
+  /usr/local/sbin/mgmt status || true
+}
+
 cmd_local_dokploy() {
   case "${1:-}" in
     on)
@@ -573,6 +640,7 @@ case "${1:-}" in
   pangolin-reset)  shift; cmd_pangolin_reset "$@";;
   uninstall)       shift; cmd_uninstall "$@";;
   pangolin-edition) shift; cmd_pangolin_edition "$@";;
+  update)          shift; cmd_update "$@";;
   _render-wg)      render_wg;;
-  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
 esac
